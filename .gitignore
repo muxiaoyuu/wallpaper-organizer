@@ -1,0 +1,13 @@
+# 本地运行产生的缓存与日志
+wallpaper_organizer_settings.json
+wallpaper_move_log.txt
+
+# Python
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+
+# WorkBuddy 内部数据
+.workbuddy/

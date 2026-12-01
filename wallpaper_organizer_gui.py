@@ -1,0 +1,1110 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+壁纸整理工具 GUI 版（CustomTkinter 现代深色界面）
+版本号由 VERSION_MAJOR / VERSION_MINOR 统一管理：大改升主版本，小改升次版本
+========================
+功能：
+  1. 扫描 Wallpaper Engine 壁纸目录，按"软件内播放列表(文件夹)"分组，勾选多选
+  2. 有 directories 的壁纸：把图片子文件夹改名后移动
+  3. 无 directories 但有 scene.pkg 的壁纸：从 pkg 提取图片，命名 01.jpg/png 起，放入 标题-NP 文件夹
+  4. 拖拽 scene.pkg 到功能区域：单独提取图片到 目标目录/包名/ 下
+  5. 现代深色 UI（CustomTkinter + pywinstyles），大字体，全过程写日志
+
+依赖：lz4 pillow texture2ddecoder customtkinter pywinstyles
+"""
+
+import os
+import re
+import sys
+import json
+import io
+import struct
+import queue
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import customtkinter as ctk
+
+# ---- pkg 解码依赖（可选，用时才报）----
+try:
+    import lz4.block as _lz4
+except ImportError:
+    _lz4 = None
+try:
+    from PIL import Image as _Image
+except ImportError:
+    _Image = None
+
+# 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
+VERSION_MAJOR = 2
+VERSION_MINOR = 5
+VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
+APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
+IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
+BAD_CHARS = re.compile(r'[\\/:*?"<>|]')
+MAGIC_PREFIX = b"PKGV00"
+
+DEFAULT_WALLPAPER_DIR = r"D:\steam\steamapps\workshop\content\431960"
+DEFAULT_DEST_DIR = r"D:\ye\good"
+DEFAULT_WE_CONFIG = r"D:\steam\steamapps\common\wallpaper_engine\config.json"
+LOG_NAME = "wallpaper_move_log.txt"
+SETTINGS_NAME = "wallpaper_organizer_settings.json"   # 自动识别结果缓存
+
+# 列表列宽（表头与数据行共用，保证严格对齐）
+COL_SEL = 28
+COL_TITLE = 480      # 壁纸名称加宽
+COL_GROUP = 130
+COL_ID = 110
+COL_COUNT = 70
+COL_SRC = 90
+
+
+# ---------------- 路径自动识别 ----------------
+
+def find_steam_roots():
+    """找出所有可能的 Steam 安装根路径（注册表 + 常见盘符）。"""
+    roots = []
+    # 注册表
+    try:
+        import winreg
+        for hive, path in [(winreg.HKEY_CURRENT_USER, r"SOFTWARE\Valve\Steam"),
+                           (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
+                           (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam")]:
+            try:
+                with winreg.OpenKey(hive, path) as k:
+                    for name in ("SteamPath", "InstallPath"):
+                        try:
+                            v, _ = winreg.QueryValueEx(k, name)
+                            if v and os.path.isdir(v):
+                                roots.append(v)
+                        except FileNotFoundError:
+                            pass
+            except Exception:
+                pass
+    except Exception:
+        pass
+    # 常见路径
+    for drive in "CDEFG":
+        for p in (f"{drive}:\\Program Files (x86)\\Steam", f"{drive}:\\Steam", f"{drive}:\\steam"):
+            if os.path.isdir(p) and p not in roots:
+                roots.append(p)
+    return roots
+
+
+def auto_detect_paths():
+    """自动探测 wallpaper 壁纸实际目录与 config.json，返回 (wall_dir, config_path)。"""
+    best_wall, best_cfg = '', ''
+    # 1) 从 Steam 根推导
+    for root in find_steam_roots():
+        wall = os.path.join(root, "steamapps", "workshop", "content", "431960")
+        cfg = os.path.join(root, "steamapps", "common", "wallpaper_engine", "config.json")
+        if os.path.isdir(wall) and not best_wall:
+            best_wall = wall
+        if os.path.isfile(cfg) and not best_cfg:
+            best_cfg = cfg
+    # 2) 无线索时：按常见路径逐个验证
+    for p in (DEFAULT_WALLPAPER_DIR, r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960"):
+        if os.path.isdir(p):
+            best_wall = best_wall or p
+            break
+    for p in (DEFAULT_WE_CONFIG, r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\config.json"):
+        if os.path.isfile(p):
+            best_cfg = best_cfg or p
+            break
+    # 3) 有壁纸目录但没 config：从壁纸目录反推 Steam 根再找 config
+    if best_wall and not best_cfg:
+        parts = best_wall.split(os.sep)
+        if "steamapps" in parts:
+            i = parts.index("steamapps")
+            root = os.sep.join(parts[:i])
+            cand = os.path.join(root, "steamapps", "common", "wallpaper_engine", "config.json")
+            if os.path.isfile(cand):
+                best_cfg = cand
+    # 4) 有 config 但没壁纸目录：反推
+    if best_cfg and not best_wall:
+        parts = best_cfg.split(os.sep)
+        if "steamapps" in parts:
+            i = parts.index("steamapps")
+            root = os.sep.join(parts[:i])
+            cand = os.path.join(root, "steamapps", "workshop", "content", "431960")
+            if os.path.isdir(cand):
+                best_wall = cand
+    wall = best_wall or DEFAULT_WALLPAPER_DIR
+    cfg = best_cfg or DEFAULT_WE_CONFIG
+    return norm_drive(wall), norm_drive(cfg)
+
+
+def norm_drive(path):
+    """把盘符字母规范为大写：d:\\... → D:\\..."""
+    if not path:
+        return path
+    if len(path) >= 2 and path[1] == ':' and path[0].isalpha():
+        return path[0].upper() + path[1:]
+    return path
+
+
+def load_settings():
+    """读缓存的路径设置。"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), SETTINGS_NAME)
+    if os.path.isfile(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            for k in ('wall_dir', 'config_path', 'dest_dir'):
+                if k in data:
+                    data[k] = norm_drive(data[k])
+            return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_settings(wall_dir, config_path, dest_dir):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), SETTINGS_NAME)
+    try:
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({'wall_dir': wall_dir, 'config_path': config_path, 'dest_dir': dest_dir},
+                      f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+# 字体（与 WorkBuddy 对话框接近：微软雅黑 11pt）
+FONT_FAMILY = "Microsoft YaHei UI"
+FONT_SIZE = 11
+FONT = (FONT_FAMILY, FONT_SIZE)
+FONT_BOLD = (FONT_FAMILY, FONT_SIZE, "bold")
+FONT_SMALL = (FONT_FAMILY, FONT_SIZE - 1)
+
+
+# ---------------- 通用工具 ----------------
+
+def clean_title(title: str, fallback: str) -> str:
+    """沿用原脚本清洗规则，并把空格替换为连字符 -。"""
+    if not title:
+        return fallback
+    name = re.sub(r'\[[^\]]*\]', '', title)
+    name = re.sub(r'节选\s*\d+\s*[Pp]\s*\d*\s*[Vv]?', '', name)
+    name = re.sub(r'\d+\s*[Pp]\s*\d*\s*[Vv]?', '', name)
+    name = re.sub(r'\d+(\.\d+)?\s*(MB|GB|M|G)\b', '', name, flags=re.I)
+    name = BAD_CHARS.sub('', name)
+    name = re.sub(r'\s+', '-', name)         # 空格改为连字符 -（原为删除空格）
+    name = re.sub(r'-{2,}', '-', name)       # 合并连续连字符，避免出现 ---
+    name = name.strip('-,_.')
+    return name or fallback
+
+
+def count_images(folder: str) -> int:
+    n = 0
+    for _, _, files in os.walk(folder):
+        for f in files:
+            if os.path.splitext(f)[1].lower() in IMG_EXT:
+                n += 1
+    return n
+
+
+def read_title(wall_dir: str) -> str:
+    pj = os.path.join(wall_dir, 'project.json')
+    if os.path.isfile(pj):
+        try:
+            with open(pj, 'r', encoding='utf-8') as f:
+                return str(json.load(f).get('title', ''))
+        except Exception:
+            pass
+    return ''
+
+
+def load_playlists(config_path: str):
+    """从 config.json 读取播放列表：<用户ID>.general.browser.folders = [{title, items:{wid:{}}}]"""
+    result = []
+    if not os.path.isfile(config_path):
+        return result
+    try:
+        with open(config_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        for uid, node in data.items():
+            if not isinstance(node, dict):
+                continue
+            browser = node.get('general', {}).get('browser', {}) if isinstance(node.get('general'), dict) else {}
+            folders = browser.get('folders') if isinstance(browser, dict) else None
+            if isinstance(folders, list):
+                for folder in folders:
+                    if not isinstance(folder, dict):
+                        continue
+                    title = str(folder.get('title', ''))
+                    items = folder.get('items', {})
+                    ids = set(items.keys()) if isinstance(items, dict) else set()
+                    result.append({'title': title, 'ids': ids})
+    except Exception:
+        pass
+    return result
+
+
+# ---------------- pkg 提取（内嵌自 extract_pkg.py）----------------
+
+def pkg_count_tex(pkg_path: str):
+    """只读文件头统计 .tex 条目数，不解码、不全读，速度快。"""
+    try:
+        with open(pkg_path, 'rb') as f:
+            head = f.read(16)
+            if len(head) < 16 or head[4:10] != MAGIC_PREFIX:
+                return 0
+            count = struct.unpack('<I', head[12:16])[0]
+            off = 16
+            tex = 0
+            # 索引区逐条读（只 seek，不读数据区）
+            for _ in range(count):
+                nl_bytes = f.read(4)
+                if len(nl_bytes) < 4:
+                    break
+                nl = struct.unpack('<I', nl_bytes)[0]
+                name = f.read(nl).decode('utf-8', 'replace')
+                f.read(8)  # offset + size
+                off += 4 + nl + 8
+                if name.lower().endswith('.tex'):
+                    tex += 1
+            return tex
+    except Exception:
+        return 0
+
+
+def parse_pkg(data: bytes):
+    if len(data) < 16 or data[4:10] != MAGIC_PREFIX:
+        raise ValueError("不是有效的 PKG 格式文件")
+    count = struct.unpack('<I', data[12:16])[0]
+    off = 16
+    entries = []
+    for _ in range(count):
+        name_len = struct.unpack('<I', data[off:off + 4])[0]
+        off += 4
+        name = data[off:off + name_len].decode('utf-8', 'replace')
+        off += name_len
+        off += 4  # offset
+        size = struct.unpack('<I', data[off:off + 4])[0]
+        off += 4
+        entries.append((name, size))
+    return entries, off
+
+
+def parse_tex(blob: bytes):
+    if len(blob) < 46 or blob[:8] != b"TEXV0005":
+        return None
+    off = 9
+    if blob[off:off + 8] != b"TEXI0001":
+        return None
+    off += 9
+    off += 28  # 7 ints
+    container = blob[off:off + 8]
+    if container not in (b"TEXB0001", b"TEXB0002", b"TEXB0003", b"TEXB0004"):
+        return None
+    off += 9
+    off += 4  # image_count
+    image_format = 0
+    if container in (b"TEXB0003", b"TEXB0004"):
+        image_format = struct.unpack("<i", blob[off:off + 4])[0]
+        off += 4
+        if container == b"TEXB0004":
+            off += 4  # is_video
+    mip_count = struct.unpack("<i", blob[off:off + 4])[0]
+    off += 4
+    if mip_count <= 0:
+        return None
+    mip_w, mip_h, is_lz4, dec_bytes, byte_count = struct.unpack("<5i", blob[off:off + 20])
+    off += 20
+    return image_format, mip_w, mip_h, is_lz4, dec_bytes, blob[off:off + byte_count]
+
+
+def tex_to_image(tex_data: bytes):
+    info = parse_tex(tex_data)
+    if info is None:
+        return None
+    image_format, w, h, is_lz4, dec_bytes, mip_bytes = info
+    if image_format in (13, 2):
+        if _Image is None:
+            return None
+        try:
+            img = _Image.open(io.BytesIO(mip_bytes))
+            img.load()
+            return img, (".png" if image_format == 13 else ".jpg")
+        except Exception:
+            return None
+    if image_format == -1:
+        raw = mip_bytes
+        if is_lz4:
+            if _lz4 is None:
+                return None
+            try:
+                raw = _lz4.decompress(mip_bytes, uncompressed_size=dec_bytes)
+            except Exception:
+                return None
+        if _Image is None:
+            return None
+        fmt = struct.unpack("<i", tex_data[18:22])[0]
+        if fmt == 0:
+            img = _Image.frombytes("RGBA", (w, h), raw)
+        elif fmt == 7:
+            img = _dxt_decode(raw, w, h, 1)
+        elif fmt == 6:
+            img = _dxt_decode(raw, w, h, 3)
+        elif fmt == 4:
+            img = _dxt_decode(raw, w, h, 5)
+        elif fmt == 8:
+            img = _Image.frombytes("LA", (w, h), raw)
+        elif fmt == 9:
+            img = _Image.frombytes("L", (w, h), raw)
+        else:
+            return None
+        return img, ".png"
+    return None
+
+
+def _dxt_decode(data, width, height, dxt_type):
+    if _Image is None:
+        return None
+    try:
+        import texture2ddecoder as _td
+        if dxt_type == 1:
+            raw = _td.decode_bc1(data, width, height)
+            return _Image.frombytes("RGBA", (width, height), raw, "raw", "BGRA")
+        elif dxt_type == 5:
+            raw = _td.decode_bc3(data, width, height)
+            return _Image.frombytes("RGBA", (width, height), raw, "raw", "BGRA")
+    except Exception:
+        pass
+    # 纯 Python 回退（DXT1）
+    import struct as _s
+    block_size = 8 if dxt_type == 1 else 16
+    out = bytearray(width * height * 4)
+
+    def color565(c):
+        r = (c >> 11) & 0x1F
+        g = (c >> 5) & 0x3F
+        b = c & 0x1F
+        return ((r * 255 + 15) // 31, (g * 255 + 31) // 63, (b * 255 + 15) // 31)
+
+    for by in range(0, height, 4):
+        for bx in range(0, width, 4):
+            idx = ((by // 4) * (width // 4) + (bx // 4)) * block_size
+            if idx + block_size > len(data):
+                continue
+            c0, c1 = _s.unpack("<HH", data[idx:idx + 4])
+            col0, col1 = color565(c0), color565(c1)
+            table = data[idx + 4:idx + 8]
+            if c0 > c1:
+                colors = [col0, col1,
+                          ((2*col0[0]+col1[0])//3, (2*col0[1]+col1[1])//3, (2*col0[2]+col1[2])//3),
+                          ((col0[0]+2*col1[0])//3, (col0[1]+2*col1[1])//3, (col0[2]+2*col1[2])//3)]
+            else:
+                colors = [col0, col1,
+                          ((col0[0]+col1[0])//2, (col0[1]+col1[1])//2, (col0[2]+col1[2])//2),
+                          (0, 0, 0)]
+            for py in range(4):
+                for px in range(4):
+                    pib = py * 4 + px
+                    code = (table[pib // 4] >> (2 * (pib % 4))) & 0x3
+                    r, g, b = colors[code]
+                    a = 255
+                    ox, oy = bx + px, by + py
+                    if ox < width and oy < height:
+                        o = (oy * width + ox) * 4
+                        out[o], out[o+1], out[o+2], out[o+3] = r, g, b, a
+    return _Image.frombytes("RGBA", (width, height), bytes(out))
+
+
+def extract_pkg_images(pkg_path: str, out_dir: str, start_idx: int = 1):
+    """从 pkg 提取所有图片到 out_dir，命名 01.ext、02.ext…，返回保存路径列表。"""
+    global _lz4, _Image
+    if _Image is None or _lz4 is None:
+        raise RuntimeError("缺少依赖 pillow / lz4")
+    with open(pkg_path, 'rb') as f:
+        data = f.read()
+    entries, data_off = parse_pkg(data)
+    os.makedirs(out_dir, exist_ok=True)
+    pos = data_off
+    saved = []
+    idx = start_idx
+    for name, size in entries:
+        blob = data[pos:pos + size]
+        pos += size
+        if name.lower().endswith('.tex'):
+            result = tex_to_image(blob)
+            if result is not None:
+                img, ext = result
+                fname = f"{idx:02d}{ext}"
+                fp = os.path.join(out_dir, fname)
+                try:
+                    img.save(fp)
+                    saved.append(fp)
+                    idx += 1
+                except Exception:
+                    pass
+    return saved
+
+
+# ---------------- 扫描壁纸 ----------------
+
+def scan_wallpapers(root: str, playlists: list):
+    """扫描壁纸根目录。返回 dict 列表。只读 pkg 头部统计图片数，不解码。"""
+    result = []
+    if not os.path.isdir(root):
+        return result
+    # 建立 wid -> 播放列表名 映射
+    wid2pl = {}
+    for pl in playlists:
+        for wid in pl['ids']:
+            wid2pl.setdefault(str(wid), []).append(pl['title'])
+
+    for entry in os.listdir(root):
+        wall_dir = os.path.join(root, entry)
+        if not os.path.isdir(wall_dir) or not os.path.isfile(os.path.join(wall_dir, 'project.json')):
+            continue
+        title = read_title(wall_dir)
+        name = clean_title(title, entry)
+        dirs_path = os.path.join(wall_dir, 'directories')
+        subs = []
+        source = '无图片'
+        total = 0
+        pkg_path = ''
+        if os.path.isdir(dirs_path):
+            for sub in os.listdir(dirs_path):
+                sp = os.path.join(dirs_path, sub)
+                if os.path.isdir(sp):
+                    c = count_images(sp)
+                    subs.append((sp, c))
+                    total += c
+            source = 'directories'
+        else:
+            # 找 pkg
+            for f in os.listdir(wall_dir):
+                if f.lower().endswith('.pkg'):
+                    pkg_path = os.path.join(wall_dir, f)
+                    break
+            if pkg_path:
+                total = pkg_count_tex(pkg_path)   # 只读头部
+                source = 'pkg'
+        result.append({
+            'id': entry,
+            'dir': wall_dir,
+            'title': title or entry,
+            'name': name,
+            'subs': subs,
+            'pkg': pkg_path,
+            'source': source,
+            'count': total,
+            'group': '、'.join(wid2pl.get(entry, [])) or '（未分组）',
+            'selected': True,
+            'manual': False,
+        })
+    result.sort(key=lambda x: (x['group'], x['id']))
+    return result
+
+
+# ---------------- 主界面 ----------------
+
+# ---------------- 主界面（CustomTkinter 现代深色风格）----------------
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("1180x680")
+        self.root.minsize(1000, 640)   # 最小高度保证底部栏完整可见
+
+        # 路径：优先用缓存（有效则直接用），否则自动探测并保存
+        st = load_settings()
+        wall = st.get('wall_dir', '')
+        cfg = st.get('config_path', '')
+        if not (wall and os.path.isdir(wall)) or not (cfg and os.path.isfile(cfg)):
+            wall, cfg = auto_detect_paths()
+            save_settings(wall, cfg, st.get('dest_dir', DEFAULT_DEST_DIR))
+            self._auto_detected = True
+        else:
+            self._auto_detected = False
+        self.wall_dir = tk.StringVar(value=wall)
+        self.dest_dir = tk.StringVar(value=st.get('dest_dir', DEFAULT_DEST_DIR))
+        self.config_path = tk.StringVar(value=cfg)
+        self.group_var = tk.StringVar(value='全部')
+        self.search_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="就绪 — 点【扫描壁纸】开始，或把 scene.pkg 拖到下方区域")
+
+        self.items = []
+        self.row_widgets = {}     # item -> (frame, check_var)
+        self.playlists = []
+        self.drag_pkgs = []
+        self.worker = None
+        self._log_lock = threading.Lock()
+        self.theme = "dark"       # 当前主题：dark / light
+        self.card_frames = []     # 需要跟随主题换背景的卡片
+        self.log_visible = False  # 日志默认隐藏
+
+        # 窗口美化（Windows 11 深色标题栏）
+        try:
+            import pywinstyles
+            pywinstyles.apply_style(root, "dark")
+        except Exception:
+            pass
+
+        self._build_ui()
+        # 启动后自动扫描一次，打开即可看到壁纸列表
+        self.root.after(300, self._scan)
+
+    # ---------- UI 构建 ----------
+    def _build_ui(self):
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        # ===== 底部栏：最先 pack，永久占据窗口底部，窗口缩小时绝不被挤出 =====
+        self.BOTTOM_W = 1080
+        bot = ctk.CTkFrame(self.root, corner_radius=10, width=self.BOTTOM_W, height=52)
+        bot.pack(side='bottom', pady=(5, 10))   # 第一个 pack → 优先占底部
+        bot.pack_propagate(False)
+        self.bot_bar = bot
+        self.card_frames.append(bot)
+
+        # 顶部标题栏（标题 + 标签切换 + 主题按钮，合为一行）
+        header = ctk.CTkFrame(self.root, corner_radius=10, height=58)
+        header.pack(fill='x', padx=12, pady=(10, 6))
+        header.pack_propagate(False)
+        self.card_frames.append(header)
+        ctk.CTkLabel(header, text="壁纸整理工具（wallpaper）", font=ctk.CTkFont(size=18, weight="bold")).pack(side='left', padx=(16, 6))
+        ctk.CTkLabel(header, text=f"v{VERSION}", font=ctk.CTkFont(size=11),
+                     text_color=("gray60", "gray40")).pack(side='left')
+        # 标签切换按钮（集成在标题栏，类似 Word）
+        self.tab_buttons = {}
+        tabbar = ctk.CTkFrame(header, fg_color="transparent")
+        tabbar.pack(side='left', padx=(24, 0))
+        for name in ("壁纸整理", "pkg提取", "日志"):
+            b = ctk.CTkButton(tabbar, text=name, width=72, height=28,
+                              font=ctk.CTkFont(size=12), fg_color="transparent",
+                              text_color=("gray30", "gray70"),
+                              command=lambda n=name: self._switch_tab(n))
+            b.pack(side='left', padx=2)
+            self.tab_buttons[name] = b
+        self.theme_btn = ctk.CTkButton(header, text="☀ 浅色", width=72, height=28,
+                                       font=ctk.CTkFont(size=12), command=self._toggle_theme)
+        self.theme_btn.pack(side='right', padx=14)
+
+        # 路径卡片（2 行，全局可见）
+        paths = ctk.CTkFrame(self.root, corner_radius=10)
+        paths.pack(fill='x', padx=12, pady=5)
+        paths.grid_columnconfigure(1, weight=1)
+        self.card_frames.append(paths)
+        rows = [
+            ("壁纸目录", self.wall_dir, self._pick_wall_dir, "扫描壁纸", self._scan),
+            ("目标目录", self.dest_dir, self._pick_dest_dir, "打开", self._open_dest),
+        ]
+        for r, (label, var, browse, btn_text, cmd) in enumerate(rows):
+            ctk.CTkLabel(paths, text=label, font=ctk.CTkFont(size=13), width=72, anchor='w').grid(
+                row=r, column=0, sticky='w', padx=(14, 4), pady=5)
+            ctk.CTkEntry(paths, textvariable=var, font=ctk.CTkFont(size=13), height=30).grid(
+                row=r, column=1, sticky='we', padx=4, pady=5)
+            ctk.CTkButton(paths, text="浏览…", width=60, height=30, command=browse).grid(
+                row=r, column=2, padx=4, pady=5)
+            ctk.CTkButton(paths, text=btn_text, width=82, height=30, command=cmd).grid(
+                row=r, column=3, padx=(4, 14), pady=5)
+
+        # 工具条（紧贴路径卡片，紧凑）
+        bar = ctk.CTkFrame(self.root, corner_radius=8, height=40)
+        bar.pack(fill='x', padx=12, pady=(2, 4))
+        bar.pack_propagate(False)
+        self.card_frames.append(bar)
+        ctk.CTkLabel(bar, text="wallpaper内的分组", font=ctk.CTkFont(size=12)).pack(side='left', padx=(12, 4))
+        self.group_combo = ctk.CTkComboBox(bar, values=['全部'], variable=self.group_var,
+                                           width=120, height=28, command=lambda *_: self._refresh())
+        self.group_combo.pack(side='left', padx=4)
+        ctk.CTkLabel(bar, text="搜索", font=ctk.CTkFont(size=12)).pack(side='left', padx=(10, 4))
+        search = ctk.CTkEntry(bar, textvariable=self.search_var, width=160, height=28,
+                              placeholder_text="标题或 ID")
+        search.pack(side='left', padx=4)
+        # 搜索防抖：输入后 250ms 才刷新，避免每字符重建大量控件导致卡顿
+        self._search_job = None
+        self.search_var.trace_add('write', lambda *_: self._on_search_changed())
+        ctk.CTkButton(bar, text="全选", width=52, height=28, command=lambda: self._select_all(True)).pack(side='left', padx=3)
+        ctk.CTkButton(bar, text="全不选", width=60, height=28, command=lambda: self._select_all(False)).pack(side='left', padx=3)
+        ctk.CTkButton(bar, text="添加图片…", height=28, command=self._add_manual).pack(side='left', padx=3)
+
+        # ===== 内容区（标签栏已集成到顶部标题栏）=====
+        self.tabview = ctk.CTkTabview(self.root, corner_radius=10, height=300)
+        # expand=True：窗口缩小时列表区收缩，把空间让给底部栏，保证底部栏始终可见
+        self.tabview.pack(fill='both', expand=True, padx=12, pady=(2, 5))
+        self.tabview.add("壁纸整理")
+        self.tabview.add("pkg提取")
+        self.tabview.add("日志")
+        self.tabview.set("壁纸整理")
+        # 隐藏 CTkTabview 自带标签栏，改用标题栏里的按钮切换
+        try:
+            self.tabview._segmented_button.grid_forget()
+            # 把内容 frame 移到 row 0 并去掉 pady，消除标签栏留下的顶部空白
+            for tab_name in ("壁纸整理", "pkg提取", "日志"):
+                self.tabview.tab(tab_name).grid(row=0, column=0, pady=0, padx=6, sticky='nesw')
+        except Exception:
+            pass
+        self._switch_tab("壁纸整理")
+
+        # ---------- Tab1: 壁纸整理 ----------
+        tab_main = self.tabview.tab("壁纸整理")
+        # 列表区（滚动 + 勾选）
+        list_card = ctk.CTkFrame(tab_main, corner_radius=8)
+        list_card.pack(fill='both', expand=True, padx=8, pady=(0, 4))
+        self.card_frames.append(list_card)
+        head = ctk.CTkFrame(list_card, fg_color=("gray75", "gray25"), corner_radius=6, height=32)
+        head.pack(fill='x', padx=6, pady=(2, 2))
+        head.pack_propagate(False)
+        # 表头：除"壁纸名称"左对齐外，其余全部居中
+        head_inner = ctk.CTkFrame(head, fg_color="transparent")
+        head_inner.pack(fill='both', padx=(10, 2))
+        heads = [("选", COL_SEL, (0, 2), 'center'), ("壁纸名称", COL_TITLE, 4, 'w'),
+                 ("wallpaper内的分组", COL_GROUP, 4, 'center'), ("ID", COL_ID, 4, 'center'),
+                 ("图片数", COL_COUNT, 4, 'center'), ("来源", COL_SRC, 4, 'center')]
+        for text, w, pad, anch in heads:
+            ctk.CTkLabel(head_inner, text=text, font=ctk.CTkFont(size=13, weight="bold"),
+                         width=w, anchor=anch).pack(side='left', padx=pad)
+
+        self.scroll = ctk.CTkScrollableFrame(list_card, corner_radius=6, label_text="")
+        self.scroll.pack(fill='both', expand=True, padx=6, pady=(2, 6))
+
+        # ---------- Tab2: pkg提取 ----------
+        tab_pkg = self.tabview.tab("pkg提取")
+        drop_card = ctk.CTkFrame(tab_pkg, corner_radius=8, fg_color=("gray88", "gray18"))
+        drop_card.pack(fill='both', expand=True, padx=8, pady=8)
+        self.card_frames.append(drop_card)
+        self.drop_label = ctk.CTkLabel(
+            drop_card,
+            text="把 .pkg 文件拖到这里（可多个）\n\n提取图片到  目标目录\\包名\\01.jpg、02.png…",
+            font=ctk.CTkFont(size=15), corner_radius=10, height=150,
+            fg_color=("gray82", "gray22"))
+        self.drop_label.pack(fill='both', expand=True, padx=12, pady=(12, 8))
+        # 注册拖拽
+        try:
+            import pywinstyles
+            self.root.update()
+            pywinstyles.apply_dnd(self.drop_label, self._on_drop)
+        except Exception as e:
+            self._log(f"[提示] 拖拽注册失败：{e}，请用【选择 pkg】按钮")
+        db = ctk.CTkFrame(drop_card, fg_color="transparent")
+        db.pack(fill='x', padx=12, pady=(0, 12))
+        ctk.CTkButton(db, text="选择 pkg…", width=100, height=30, command=self._pick_pkgs).pack(side='left')
+        ctk.CTkButton(db, text="清空", width=60, height=30, command=self._clear_drag).pack(side='left', padx=8)
+        self.drag_count = ctk.CTkLabel(db, text="拖入 pkg：0 个", font=ctk.CTkFont(size=13))
+        self.drag_count.pack(side='left', padx=10)
+
+        # ---------- Tab3: 日志 ----------
+        tab_log = self.tabview.tab("日志")
+        self.log_card = ctk.CTkFrame(tab_log, corner_radius=8)
+        self.log_card.pack(fill='both', expand=True, padx=8, pady=8)
+        self.card_frames.append(self.log_card)
+        self.log_box = ctk.CTkTextbox(self.log_card, font=ctk.CTkFont(size=12, family="Consolas"), corner_radius=8)
+        self.log_box.pack(fill='both', expand=True, padx=10, pady=(10, 4))
+        logbar = ctk.CTkFrame(self.log_card, fg_color="transparent")
+        logbar.pack(fill='x', padx=10, pady=(0, 8))
+        ctk.CTkButton(logbar, text="用记事本打开日志", width=130, height=26,
+                      font=ctk.CTkFont(size=12), command=self._open_log).pack(side='right')
+
+        # 底部栏内容填充（frame 已在最前面创建并 pack）
+        BOTTOM_W = self.BOTTOM_W
+        self.status_label = ctk.CTkLabel(bot, textvariable=self.status_var, font=ctk.CTkFont(size=12),
+                                         text_color=("#2ecc71", "#2ecc71"), anchor='w', width=700)
+        self.status_label.place(x=14, y=12)
+        ctk.CTkButton(bot, text="仅预览", width=84, height=32,
+                      command=lambda: self._run(False)).place(x=BOTTOM_W - 110, y=10)
+        self.btn_run = ctk.CTkButton(bot, text="开始整理", width=116, height=32,
+                                     fg_color=("#1f6aa5", "#144870"), command=self._run)
+        self.btn_run.place(x=BOTTOM_W - 250, y=10)
+
+    def _toggle_theme(self):
+        """切换浅色(白底)/深色(当前样式)。"""
+        if self.theme == "dark":
+            self.theme = "light"
+            ctk.set_appearance_mode("light")
+            self.theme_btn.configure(text="🌙 深色")
+            # 纯白背景
+            try:
+                self.root.configure(fg_color="#ffffff")
+                for card in self.card_frames:
+                    card.configure(fg_color="#ffffff")
+                # 拖拽区浅色
+                self.drop_label.configure(fg_color="#f0f2f5")
+            except Exception:
+                pass
+            # 标题栏浅色
+            try:
+                import pywinstyles
+                pywinstyles.apply_style(self.root, "normal")
+            except Exception:
+                pass
+            self._log("已切换：浅色（白色背景）")
+        else:
+            self.theme = "dark"
+            ctk.set_appearance_mode("dark")
+            self.theme_btn.configure(text="☀ 浅色")
+            try:
+                self.drop_label.configure(fg_color=("gray82", "gray22"))
+            except Exception:
+                pass
+            try:
+                import pywinstyles
+                pywinstyles.apply_style(self.root, "dark")
+            except Exception:
+                pass
+            self._log("已切换：深色")
+
+    def _switch_tab(self, name):
+        """切换标签页并更新标题栏按钮选中态。"""
+        try:
+            self.tabview.set(name)
+            for n, b in self.tab_buttons.items():
+                if n == name:
+                    b.configure(fg_color=("#1f6aa5", "#144870"), text_color=("white", "white"))
+                else:
+                    b.configure(fg_color="transparent", text_color=("gray30", "gray70"))
+        except Exception:
+            pass
+
+    def _toggle_log(self):
+        """切到日志标签页（兼容旧调用）。"""
+        self._switch_tab("日志")
+        try:
+            self.log_box.see('end')
+        except Exception:
+            pass
+
+    # ---------- 交互 ----------
+    def _log(self, msg):
+        if not hasattr(self, 'log_box'):
+            return
+        with self._log_lock:
+            self.log_box.insert('end', msg + '\n')
+            self.log_box.see('end')
+
+    def _pick_wall_dir(self):
+        d = filedialog.askdirectory(initialdir=self.wall_dir.get(), title="选择壁纸目录")
+        if d:
+            self.wall_dir.set(d)
+            save_settings(self.wall_dir.get(), self.config_path.get(), self.dest_dir.get())
+
+    def _pick_dest_dir(self):
+        d = filedialog.askdirectory(initialdir=self.dest_dir.get(), title="选择目标文件夹")
+        if d:
+            self.dest_dir.set(d)
+            save_settings(self.wall_dir.get(), self.config_path.get(), self.dest_dir.get())
+
+    def _pick_config(self):
+        f = filedialog.askopenfilename(initialdir=os.path.dirname(self.config_path.get()),
+                                       title="选择 config.json", filetypes=[("JSON", "*.json")])
+        if f:
+            self.config_path.set(f)
+
+    def _open_dest(self):
+        d = self.dest_dir.get()
+        if os.path.isdir(d):
+            os.startfile(d)
+        else:
+            messagebox.showwarning("提示", "目标文件夹不存在：\n" + d)
+
+    def _open_log(self):
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), LOG_NAME)
+        if os.path.isfile(p):
+            os.startfile(p)
+        else:
+            messagebox.showinfo("提示", "还没有日志，先执行一次整理。")
+
+    def _ensure_paths(self):
+        """扫描/读分组前校验路径；找不到时重新自动识别并保存。返回是否全部有效。"""
+        wall = self.wall_dir.get().strip()
+        cfg = self.config_path.get().strip()
+        wall_ok = bool(wall) and os.path.isdir(wall)
+        cfg_ok = bool(cfg) and os.path.isfile(cfg)
+        if wall_ok and cfg_ok:
+            return True
+        # 失效 → 重新探测
+        self._log("[路径] 保存的壁纸目录或配置失效，正在重新自动识别…")
+        new_wall, new_cfg = auto_detect_paths()
+        if not wall_ok:
+            self.wall_dir.set(new_wall)
+            wall_ok = os.path.isdir(new_wall)
+        if not cfg_ok:
+            self.config_path.set(new_cfg)
+            cfg_ok = os.path.isfile(new_cfg)
+        save_settings(self.wall_dir.get(), self.config_path.get(), self.dest_dir.get())
+        self._log(f"[路径] 重新识别：壁纸目录={self.wall_dir.get()}  配置={self.config_path.get()}")
+        return wall_ok and cfg_ok
+
+    def _load_groups(self):
+        self._ensure_paths()
+        self.playlists = load_playlists(self.config_path.get())
+        names = ['全部'] + [p['title'] for p in self.playlists if p['title']]
+        self.group_combo.configure(values=names)
+        self.group_var.set('全部')
+        self._log(f"读取到 {len(self.playlists)} 个播放列表：" + '、'.join(p['title'] for p in self.playlists))
+        if self.items:
+            wid2pl = {}
+            for pl in self.playlists:
+                for wid in pl['ids']:
+                    wid2pl.setdefault(str(wid), []).append(pl['title'])
+            for it in self.items:
+                if not it.get('manual'):
+                    it['group'] = '、'.join(wid2pl.get(it['id'], [])) or '（未分组）'
+            self._refresh()
+
+    def _scan(self):
+        # 扫描前校验路径，失效则重新自动识别
+        if not self._ensure_paths():
+            messagebox.showerror("错误", "找不到 wallpaper 壁纸目录，请手动浏览选择。")
+            return
+        root_dir = self.wall_dir.get().strip()
+        # 扫描后自动读取分组（配置文件行已移除，内部自动定位 config.json）
+        self.playlists = load_playlists(self.config_path.get())
+        names = ['全部'] + [p['title'] for p in self.playlists if p['title']]
+        self.group_combo.configure(values=names)
+        if self.group_var.get() not in names:
+            self.group_var.set('全部')
+        self._log(f"自动读取分组：{len(self.playlists)} 个（" + '、'.join(p['title'] for p in self.playlists) + "）")
+        self._log(f"扫描中（只读文件头，pkg 不解码）：{root_dir}")
+        data = scan_wallpapers(root_dir, self.playlists)
+        manual = [x for x in self.items if x.get('manual')]
+        self.items = data + manual
+        self._refresh()
+        n_dir = sum(1 for x in data if x['source'] == 'directories')
+        n_pkg = sum(1 for x in data if x['source'] == 'pkg')
+        msg = f"扫描完成：{len(data)} 个壁纸（directories {n_dir} / pkg {n_pkg}）"
+        self.status_var.set(msg)
+        self._log(msg)
+
+    def _on_search_changed(self):
+        """搜索防抖：连续输入时只刷新一次，避免卡顿。"""
+        if self._search_job is not None:
+            try:
+                self.root.after_cancel(self._search_job)
+            except Exception:
+                pass
+        self._search_job = self.root.after(250, self._refresh)
+
+    def _visible_items(self):
+        kw = self.search_var.get().strip().lower()
+        grp = self.group_var.get()
+        out = []
+        for it in self.items:
+            if kw and kw not in it['title'].lower() and kw not in it['id'].lower():
+                continue
+            if grp and grp != '全部' and grp not in it.get('group', ''):
+                continue
+            out.append(it)
+        return out
+
+    def _refresh(self):
+        for w in self.scroll.winfo_children():
+            w.destroy()
+        self.row_widgets.clear()
+        for it in self._visible_items():
+            row = ctk.CTkFrame(self.scroll, corner_radius=6, height=36, fg_color=("gray90", "gray20"))
+            row.pack(fill='x', padx=2, pady=2)
+            row.pack_propagate(False)
+            var = tk.BooleanVar(value=it.get('selected', True))
+            chk = ctk.CTkCheckBox(row, text="", variable=var, width=COL_SEL, checkbox_width=18, checkbox_height=18,
+                                  command=lambda i=it, v=var: self._on_check(i, v))
+            chk.pack(side='left', padx=(0, 2))
+            src = '手动' if it.get('manual') else it['source']
+            inner = ctk.CTkFrame(row, fg_color="transparent")
+            inner.pack(fill='both', padx=(0, 2))
+            ctk.CTkLabel(inner, text=it['title'][:40], font=ctk.CTkFont(size=13), width=COL_TITLE, anchor='w').pack(side='left', padx=4)
+            grp_text = it.get('group', '')
+            ctk.CTkLabel(inner, text=grp_text[:14], font=ctk.CTkFont(size=12), width=COL_GROUP, anchor='center',
+                         text_color=("#3a7ebf", "#5da9e9")).pack(side='left', padx=4)
+            ctk.CTkLabel(inner, text=it['id'], font=ctk.CTkFont(size=12), width=COL_ID, anchor='center',
+                         text_color=("gray50", "gray60")).pack(side='left', padx=4)
+            ctk.CTkLabel(inner, text=str(it['count']), font=ctk.CTkFont(size=13), width=COL_COUNT, anchor='center').pack(side='left', padx=4)
+            ctk.CTkLabel(inner, text=src, font=ctk.CTkFont(size=12), width=COL_SRC, anchor='center',
+                         text_color=("#d97706", "#fbbf24") if src == 'pkg' else None).pack(side='left', padx=4)
+            self.row_widgets[id(it)] = (row, var)
+
+    def _on_check(self, item, var):
+        item['selected'] = var.get()
+
+    def _select_all(self, val):
+        for it in self._visible_items():
+            it['selected'] = val
+        self._refresh()
+
+    def _add_manual(self):
+        paths = filedialog.askopenfilenames(
+            title="多选图片", filetypes=[("图片文件", "*.jpg *.jpeg *.png *.bmp *.gif *.webp"), ("所有文件", "*.*")])
+        if not paths:
+            folder = filedialog.askdirectory(title="或选择图片文件夹")
+            if not folder:
+                return
+            paths = [folder]
+        groups = {}
+        for p in paths:
+            parent = p if os.path.isdir(p) else os.path.dirname(p)
+            groups.setdefault(parent, []).append(p)
+        for parent, files in groups.items():
+            base = os.path.basename(parent.rstrip('\\/')) or parent
+            n = sum(count_images(f) if os.path.isdir(f) else 1 for f in files)
+            self.items.append({
+                'id': '手动', 'dir': parent, 'title': base, 'name': clean_title(base, base),
+                'subs': [], 'pkg': '', 'source': '手动', 'count': n, 'group': '手动项',
+                'manual': True, 'manual_files': files, 'selected': True,
+            })
+        self._refresh()
+        self.status_var.set(f"已添加 {len(groups)} 个手动项")
+
+    def _on_drop(self, file):
+        """pywinstyles 拖拽回调：逐文件调用。"""
+        if not file:
+            return
+        file = str(file).strip('{}')
+        if not file.lower().endswith('.pkg'):
+            return
+        if file not in self.drag_pkgs:
+            self.drag_pkgs.append(file)
+        self.drag_count.configure(text=f"拖入 pkg：{len(self.drag_pkgs)} 个")
+        self._log("拖入 pkg：" + os.path.basename(file))
+        self.status_var.set(f"已加入 {len(self.drag_pkgs)} 个待提取 pkg，点【开始整理】执行")
+
+    def _pick_pkgs(self):
+        paths = filedialog.askopenfilenames(title="选择 scene.pkg", filetypes=[("PKG 文件", "*.pkg")])
+        for p in paths:
+            if p not in self.drag_pkgs:
+                self.drag_pkgs.append(p)
+        self.drag_count.configure(text=f"拖入 pkg：{len(self.drag_pkgs)} 个")
+        if paths:
+            self._log("选择 pkg：" + '、'.join(os.path.basename(p) for p in paths))
+
+    def _clear_drag(self):
+        self.drag_pkgs.clear()
+        self.drag_count.configure(text="拖入 pkg：0 个")
+
+    # ---------- 执行 ----------
+    def _run(self, execute=True):
+        if self.worker and self.worker.is_alive():
+            messagebox.showinfo("提示", "正在执行中，请稍候。")
+            return
+        dest = self.dest_dir.get().strip()
+        if execute and not dest:
+            messagebox.showerror("错误", "请先选择目标文件夹。")
+            return
+        selected = [x for x in self.items if x.get('selected', True)]
+        if not selected and not self.drag_pkgs:
+            messagebox.showinfo("提示", "没有选中的壁纸，也没有拖入 pkg。")
+            return
+        self.btn_run.configure(state='disabled')
+        self.worker = threading.Thread(target=self._worker, args=(selected, list(self.drag_pkgs), dest, execute), daemon=True)
+        self.worker.start()
+
+    def _worker(self, selected, drag_pkgs, dest, execute):
+        from datetime import datetime
+        lines = [f"==== 壁纸整理日志 {datetime.now():%Y-%m-%d %H:%M:%S} ====",
+                 f"目标目录: {dest}", f"模式: {'执行' if execute else '预览'}", ""]
+        ok = fail = 0
+        used = {}
+        if execute:
+            os.makedirs(dest, exist_ok=True)
+
+        def uniq(base):
+            n = 1
+            b = base
+            while b in used:
+                n += 1
+                b = f"{base}_{n}"
+            used[b] = 1
+            return b
+
+        for it in selected:
+            try:
+                if it.get('manual') and it.get('manual_files'):
+                    files = it['manual_files']
+                    final = uniq(f"{it['name']}-{len(files)}P")
+                    if execute:
+                        td = os.path.join(dest, final)
+                        os.makedirs(td, exist_ok=True)
+                        for i, f in enumerate(files, 1):
+                            ext = os.path.splitext(f)[1].lower() or '.jpg'
+                            os.replace(f, os.path.join(td, f"{i:02d}{ext}"))
+                    lines.append(f"[完成] {final} ({len(files)}张) ← 手动项")
+                    ok += 1
+                elif it['source'] == 'directories' and it['subs']:
+                    total = sum(c for _, c in it['subs'])
+                    final = uniq(f"{it['name']}-{total}P")
+                    if execute:
+                        for sp, c in it['subs']:
+                            t = os.path.join(dest, final)
+                            n = 1
+                            while os.path.exists(t):
+                                n += 1
+                                t = os.path.join(dest, f"{final}_{n}")
+                            os.rename(sp, t)
+                    lines.append(f"[完成] {final} ({total}张) ← directories")
+                    ok += 1
+                elif it['source'] == 'pkg' and it['pkg']:
+                    if execute:
+                        n_img = pkg_count_tex(it['pkg'])
+                        final = uniq(f"{it['name']}-{n_img}P")
+                        td = os.path.join(dest, final)
+                        saved = extract_pkg_images(it['pkg'], td)
+                        lines.append(f"[完成] {final} ({len(saved)}张) ← pkg提取")
+                    else:
+                        final = uniq(f"{it['name']}-{it['count']}P")
+                        lines.append(f"[预览] {final} (~{it['count']}张) ← pkg提取")
+                    ok += 1
+                else:
+                    lines.append(f"[跳过] {it['title']} : 无图片")
+            except Exception as e:
+                lines.append(f"[失败] {it['title']}: {e}")
+                fail += 1
+            self.root.after(0, lambda t=it['title']: self._log('处理: ' + t[:30]))
+
+        for p in drag_pkgs:
+            try:
+                base = os.path.splitext(os.path.basename(p))[0]
+                final = uniq(clean_title(base, base))
+                if execute:
+                    td = os.path.join(dest, final)
+                    saved = extract_pkg_images(p, td)
+                    lines.append(f"[完成] {final}/ ({len(saved)}张) ← 拖拽pkg")
+                else:
+                    n = pkg_count_tex(p)
+                    lines.append(f"[预览] {final}/ (~{n}张) ← 拖拽pkg")
+                ok += 1
+            except Exception as e:
+                lines.append(f"[失败] 拖拽pkg {os.path.basename(p)}: {e}")
+                fail += 1
+            self.root.after(0, lambda n=os.path.basename(p): self._log('提取pkg: ' + n))
+
+        lines += ["", f"结果: 成功 {ok}，失败 {fail}", ""]
+        try:
+            lp = os.path.join(os.path.dirname(os.path.abspath(__file__)), LOG_NAME)
+            with open(lp, 'w', encoding='utf-8-sig') as f:
+                f.write('\n'.join(lines))
+        except Exception:
+            pass
+        self.root.after(0, lambda: self._done(ok, fail, execute))
+
+    def _done(self, ok, fail, execute):
+        self.btn_run.configure(state='normal')
+        self.status_var.set(f"{'完成' if execute else '预览'}：成功 {ok}，失败 {fail}")
+        self._log(f"{'执行' if execute else '预览'}完成：成功 {ok}，失败 {fail}")
+
+
+def resource_path(rel):
+    """兼容 PyInstaller 打包后资源路径。"""
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel)
+
+
+def main():
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("blue")
+    root = ctk.CTk()
+    # 设置窗口图标（非 Python 默认羽毛）
+    try:
+        ico = resource_path('app_icon.ico')
+        if os.path.isfile(ico):
+            root.iconbitmap(ico)
+    except Exception:
+        pass
+    App(root)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()
