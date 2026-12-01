@@ -38,7 +38,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 2
-VERSION_MINOR = 5
+VERSION_MINOR = 6
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -492,7 +492,7 @@ def scan_wallpapers(root: str, playlists: list):
             'source': source,
             'count': total,
             'group': '、'.join(wid2pl.get(entry, [])) or '（未分组）',
-            'selected': True,
+            'selected': False,   # 默认全部不选，由用户勾选
             'manual': False,
         })
     result.sort(key=lambda x: (x['group'], x['id']))
@@ -609,13 +609,14 @@ class App:
         bar.pack_propagate(False)
         self.card_frames.append(bar)
         ctk.CTkLabel(bar, text="wallpaper内的分组", font=ctk.CTkFont(size=12)).pack(side='left', padx=(12, 4))
-        self.group_combo = ctk.CTkComboBox(bar, values=['全部'], variable=self.group_var,
+        self.group_combo = ctk.CTkComboBox(bar, values=['全部', '主页'], variable=self.group_var,
                                            width=120, height=28, command=lambda *_: self._refresh())
         self.group_combo.pack(side='left', padx=4)
         ctk.CTkLabel(bar, text="搜索", font=ctk.CTkFont(size=12)).pack(side='left', padx=(10, 4))
         search = ctk.CTkEntry(bar, textvariable=self.search_var, width=160, height=28,
                               placeholder_text="标题或 ID")
         search.pack(side='left', padx=4)
+        ctk.CTkButton(bar, text="搜索", width=50, height=28, command=self._do_search).pack(side='left', padx=(2, 6))
         # 搜索防抖：输入后 250ms 才刷新，避免每字符重建大量控件导致卡顿
         self._search_job = None
         self.search_var.trace_add('write', lambda *_: self._on_search_changed())
@@ -832,7 +833,7 @@ class App:
     def _load_groups(self):
         self._ensure_paths()
         self.playlists = load_playlists(self.config_path.get())
-        names = ['全部'] + [p['title'] for p in self.playlists if p['title']]
+        names = ['全部', '主页'] + [p['title'] for p in self.playlists if p['title']]
         self.group_combo.configure(values=names)
         self.group_var.set('全部')
         self._log(f"读取到 {len(self.playlists)} 个播放列表：" + '、'.join(p['title'] for p in self.playlists))
@@ -854,7 +855,7 @@ class App:
         root_dir = self.wall_dir.get().strip()
         # 扫描后自动读取分组（配置文件行已移除，内部自动定位 config.json）
         self.playlists = load_playlists(self.config_path.get())
-        names = ['全部'] + [p['title'] for p in self.playlists if p['title']]
+        names = ['全部', '主页'] + [p['title'] for p in self.playlists if p['title']]
         self.group_combo.configure(values=names)
         if self.group_var.get() not in names:
             self.group_var.set('全部')
@@ -869,6 +870,16 @@ class App:
         msg = f"扫描完成：{len(data)} 个壁纸（directories {n_dir} / pkg {n_pkg}）"
         self.status_var.set(msg)
         self._log(msg)
+
+    def _do_search(self):
+        """点搜索按钮：取消防抖，立即刷新。"""
+        if self._search_job is not None:
+            try:
+                self.root.after_cancel(self._search_job)
+            except Exception:
+                pass
+        self._search_job = None
+        self._refresh()
 
     def _on_search_changed(self):
         """搜索防抖：连续输入时只刷新一次，避免卡顿。"""
@@ -886,7 +897,11 @@ class App:
         for it in self.items:
             if kw and kw not in it['title'].lower() and kw not in it['id'].lower():
                 continue
-            if grp and grp != '全部' and grp not in it.get('group', ''):
+            if grp == '主页':
+                # 主页 = 不在任何软件内文件夹（播放列表）中的壁纸
+                if it.get('manual') or '未分组' not in it.get('group', ''):
+                    continue
+            elif grp and grp != '全部' and grp not in it.get('group', ''):
                 continue
             out.append(it)
         return out
@@ -899,7 +914,7 @@ class App:
             row = ctk.CTkFrame(self.scroll, corner_radius=6, height=36, fg_color=("gray90", "gray20"))
             row.pack(fill='x', padx=2, pady=2)
             row.pack_propagate(False)
-            var = tk.BooleanVar(value=it.get('selected', True))
+            var = tk.BooleanVar(value=it.get('selected', False))
             chk = ctk.CTkCheckBox(row, text="", variable=var, width=COL_SEL, checkbox_width=18, checkbox_height=18,
                                   command=lambda i=it, v=var: self._on_check(i, v))
             chk.pack(side='left', padx=(0, 2))
@@ -943,7 +958,7 @@ class App:
             self.items.append({
                 'id': '手动', 'dir': parent, 'title': base, 'name': clean_title(base, base),
                 'subs': [], 'pkg': '', 'source': '手动', 'count': n, 'group': '手动项',
-                'manual': True, 'manual_files': files, 'selected': True,
+                'manual': True, 'manual_files': files, 'selected': False,
             })
         self._refresh()
         self.status_var.set(f"已添加 {len(groups)} 个手动项")
@@ -983,9 +998,26 @@ class App:
         if execute and not dest:
             messagebox.showerror("错误", "请先选择目标文件夹。")
             return
-        selected = [x for x in self.items if x.get('selected', True)]
+        # 只整理「当前搜索/分组结果」中被勾选的壁纸
+        visible = self._visible_items()
+        selected = [x for x in visible if x.get('selected', False)]
         if not selected and not self.drag_pkgs:
-            messagebox.showinfo("提示", "没有选中的壁纸，也没有拖入 pkg。")
+            messagebox.showinfo("提示", "当前结果中没有勾选的壁纸，也没有拖入 pkg。")
+            return
+        # 执行前弹窗确认整理份数
+        n_wall = len(selected)
+        n_pkg = len(self.drag_pkgs)
+        grp = self.group_var.get()
+        kw = self.search_var.get().strip()
+        scope = f"分组：{grp}" + (f"  搜索：{kw}" if kw else "")
+        msg = f"确认整理？（{scope}）\n\n"
+        msg += f" • 勾选壁纸：{n_wall} 份\n"
+        if n_pkg:
+            msg += f" • 拖入 pkg：{n_pkg} 份\n"
+        msg += f" • 模式：{'执行整理' if execute else '仅预览'}\n\n"
+        msg += "确定后开始，取消则返回。"
+        # 仅预览无副作用，不弹确认；执行整理才确认
+        if execute and not messagebox.askokcancel("确认整理", msg):
             return
         self.btn_run.configure(state='disabled')
         self.worker = threading.Thread(target=self._worker, args=(selected, list(self.drag_pkgs), dest, execute), daemon=True)
