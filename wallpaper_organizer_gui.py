@@ -19,6 +19,7 @@ import re
 import sys
 import json
 import io
+import hashlib
 import struct
 import queue
 import threading
@@ -37,8 +38,8 @@ except ImportError:
     _Image = None
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
-VERSION_MAJOR = 2
-VERSION_MINOR = 6
+VERSION_MAJOR = 3
+VERSION_MINOR = 0
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -50,6 +51,7 @@ DEFAULT_DEST_DIR = r"D:\ye\good"
 DEFAULT_WE_CONFIG = r"D:\steam\steamapps\common\wallpaper_engine\config.json"
 LOG_NAME = "wallpaper_move_log.txt"
 SETTINGS_NAME = "wallpaper_organizer_settings.json"   # 自动识别结果缓存
+DONE_NAME = "wallpaper_done_records.json"             # 已整理记录
 
 # 列表列宽（表头与数据行共用，保证严格对齐）
 COL_SEL = 28
@@ -169,6 +171,28 @@ def save_settings(wall_dir, config_path, dest_dir):
     except Exception:
         pass
 
+
+def load_done_records():
+    """读已整理记录：{id: 整理后的文件夹名}。"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), DONE_NAME)
+    if os.path.isfile(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_done_records(records):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), DONE_NAME)
+    try:
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(records, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
 # 字体（与 WorkBuddy 对话框接近：微软雅黑 11pt）
 FONT_FAMILY = "Microsoft YaHei UI"
 FONT_SIZE = 11
@@ -203,12 +227,58 @@ def count_images(folder: str) -> int:
     return n
 
 
+def smart_decode(raw: bytes) -> str:
+    """自适应解码中日英韩：UTF-8 优先，否则按语言特征选 cp932(日)/euc-kr(韩)/gb18030(中)。"""
+    if isinstance(raw, str):
+        return raw
+    # UTF-8 系优先（Wallpaper Engine 默认），成功后直接返回
+    for enc in ('utf-8-sig', 'utf-8'):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    # 日文：cp932 解码后含假名（且非乱码）→ 判定为日文
+    try:
+        s = raw.decode('cp932')
+        if any(0x3040 <= ord(c) <= 0x30ff for c in s):
+            return s
+    except (UnicodeDecodeError, LookupError):
+        pass
+    # 韩文：euc-kr 解码后谚文多且不含 CJK 汉字 → 判定为韩文
+    try:
+        s = raw.decode('euc-kr')
+        n_han = sum(1 for c in s if 0xac00 <= ord(c) <= 0xd7af)
+        n_cjk = sum(1 for c in s if 0x4e00 <= ord(c) <= 0x9fff)
+        if n_han > 0 and n_cjk == 0:
+            return s
+    except (UnicodeDecodeError, LookupError):
+        pass
+    # 中文：gb18030（覆盖 gbk/big5）
+    for enc in ('gb18030', 'big5', 'utf-16'):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode('utf-8', errors='replace')
+
+
 def read_title(wall_dir: str) -> str:
     pj = os.path.join(wall_dir, 'project.json')
     if os.path.isfile(pj):
         try:
-            with open(pj, 'r', encoding='utf-8') as f:
-                return str(json.load(f).get('title', ''))
+            with open(pj, 'rb') as f:
+                data = f.read()
+            # 先尝试按 JSON 解析（utf-8 系），失败则用智能解码后解析
+            for enc in ('utf-8-sig', 'utf-8', 'gb18030', 'cp932', 'euc-kr'):
+                try:
+                    obj = json.loads(data.decode(enc))
+                    return str(obj.get('title', ''))
+                except (UnicodeDecodeError, json.JSONDecodeError, LookupError):
+                    continue
+            # 兜底：正则抓 title 字段
+            m = re.search(r'"title"\s*:\s*"([^"]*)"', smart_decode(data))
+            if m:
+                return m.group(1)
         except Exception:
             pass
     return ''
@@ -258,7 +328,7 @@ def pkg_count_tex(pkg_path: str):
                 if len(nl_bytes) < 4:
                     break
                 nl = struct.unpack('<I', nl_bytes)[0]
-                name = f.read(nl).decode('utf-8', 'replace')
+                name = smart_decode(f.read(nl))
                 f.read(8)  # offset + size
                 off += 4 + nl + 8
                 if name.lower().endswith('.tex'):
@@ -277,7 +347,7 @@ def parse_pkg(data: bytes):
     for _ in range(count):
         name_len = struct.unpack('<I', data[off:off + 4])[0]
         off += 4
-        name = data[off:off + name_len].decode('utf-8', 'replace')
+        name = smart_decode(data[off:off + name_len])
         off += name_len
         off += 4  # offset
         size = struct.unpack('<I', data[off:off + 4])[0]
@@ -499,6 +569,104 @@ def scan_wallpapers(root: str, playlists: list):
     return result
 
 
+# ---------------- 整理后：文件夹融合 / 重排 ----------------
+
+def list_images(folder):
+    """列出文件夹内所有图片（含子目录），按名称排序。"""
+    out = []
+    for root, _, files in os.walk(folder):
+        for f in files:
+            if os.path.splitext(f)[1].lower() in IMG_EXT:
+                out.append(os.path.join(root, f))
+    out.sort(key=lambda p: os.path.basename(p))
+    return out
+
+
+def scan_done_folders(dest):
+    """扫描目标目录里含图片的文件夹。"""
+    result = []
+    if not os.path.isdir(dest):
+        return result
+    for name in sorted(os.listdir(dest)):
+        path = os.path.join(dest, name)
+        if not os.path.isdir(path):
+            continue
+        files = list_images(path)
+        if not files:
+            continue
+        result.append({'name': name, 'path': path, 'count': len(files),
+                       'files': files, 'selected': False})
+    return result
+
+
+def file_md5(path):
+    """按图片内容计算 MD5，用于内容去重（与文件名无关）。"""
+    h = hashlib.md5()
+    try:
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(1 << 20), b''):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return None
+
+
+def fuse_folders(folders, dest, new_name, progress=None):
+    """融合 2-4 个文件夹：图片按内容去重、重新编号 001..., 输出到新文件夹。
+    返回 (输出目录, 原始张数, 去重后张数, 跳过数)。"""
+    all_files = []
+    for f in folders:
+        all_files.extend(list_images(f['path'] if isinstance(f, dict) else f))
+    total = len(all_files)
+    seen = {}
+    unique = []
+    for p in all_files:
+        h = file_md5(p)
+        if h and h in seen:
+            continue
+        if h:
+            seen[h] = p
+        unique.append(p)
+    out = os.path.join(dest, new_name)
+    n = 1
+    base = new_name
+    while os.path.exists(out):
+        n += 1
+        out = os.path.join(dest, f"{base}_{n}")
+    os.makedirs(out, exist_ok=True)
+    for i, src in enumerate(unique, 1):
+        ext = os.path.splitext(src)[1].lower() or '.jpg'
+        dst = os.path.join(out, f"{i:03d}{ext}")
+        with open(src, 'rb') as fs, open(dst, 'wb') as fd:
+            fd.write(fs.read())
+        if progress:
+            progress(i, len(unique))
+    return out, total, len(unique), total - len(unique)
+
+
+def renumber_folder(folder, progress=None):
+    """单个文件夹图片重排为 001.jpg, 002.jpg…（最多 999）。返回 (目录, 张数)。
+    处理文件名冲突：先全部改成 .__tmp__ 临时名，再统一编号。"""
+    files = list_images(folder)
+    for i, p in enumerate(files, 1):
+        tmp = p + '.__tmp__'
+        os.replace(p, tmp)
+        files[i - 1] = tmp
+    n = 0
+    for i, tmp in enumerate(files, 1):
+        if i > 999:
+            # 超过 999 的保持原序号（极少见）
+            dst = tmp.replace('.__tmp__', '')
+        else:
+            ext = os.path.splitext(tmp.replace('.__tmp__', ''))[1].lower() or '.jpg'
+            dst = os.path.join(folder, f"{i:03d}{ext}")
+        os.replace(tmp, dst)
+        n += 1
+        if progress:
+            progress(i, len(files))
+    return folder, n
+
+
 # ---------------- 主界面 ----------------
 
 # ---------------- 主界面（CustomTkinter 现代深色风格）----------------
@@ -529,6 +697,8 @@ class App:
 
         self.items = []
         self.row_widgets = {}     # item -> (frame, check_var)
+        self.done_records = load_done_records()   # 已整理记录 {id: 文件夹名}
+        self.done_items = []
         self.playlists = []
         self.drag_pkgs = []
         self.worker = None
@@ -573,8 +743,8 @@ class App:
         self.tab_buttons = {}
         tabbar = ctk.CTkFrame(header, fg_color="transparent")
         tabbar.pack(side='left', padx=(24, 0))
-        for name in ("壁纸整理", "pkg提取", "日志"):
-            b = ctk.CTkButton(tabbar, text=name, width=72, height=28,
+        for name in ("整理前", "整理后", "pkg提取", "日志"):
+            b = ctk.CTkButton(tabbar, text=name, width=66, height=28,
                               font=ctk.CTkFont(size=12), fg_color="transparent",
                               text_color=("gray30", "gray70"),
                               command=lambda n=name: self._switch_tab(n))
@@ -628,22 +798,23 @@ class App:
         self.tabview = ctk.CTkTabview(self.root, corner_radius=10, height=300)
         # expand=True：窗口缩小时列表区收缩，把空间让给底部栏，保证底部栏始终可见
         self.tabview.pack(fill='both', expand=True, padx=12, pady=(2, 5))
-        self.tabview.add("壁纸整理")
+        self.tabview.add("整理前")
+        self.tabview.add("整理后")
         self.tabview.add("pkg提取")
         self.tabview.add("日志")
-        self.tabview.set("壁纸整理")
+        self.tabview.set("整理前")
         # 隐藏 CTkTabview 自带标签栏，改用标题栏里的按钮切换
         try:
             self.tabview._segmented_button.grid_forget()
             # 把内容 frame 移到 row 0 并去掉 pady，消除标签栏留下的顶部空白
-            for tab_name in ("壁纸整理", "pkg提取", "日志"):
+            for tab_name in ("整理前", "整理后", "pkg提取", "日志"):
                 self.tabview.tab(tab_name).grid(row=0, column=0, pady=0, padx=6, sticky='nesw')
         except Exception:
             pass
-        self._switch_tab("壁纸整理")
+        self._switch_tab("整理前")
 
-        # ---------- Tab1: 壁纸整理 ----------
-        tab_main = self.tabview.tab("壁纸整理")
+        # ---------- Tab1: 整理前 ----------
+        tab_main = self.tabview.tab("整理前")
         # 列表区（滚动 + 勾选）
         list_card = ctk.CTkFrame(tab_main, corner_radius=8)
         list_card.pack(fill='both', expand=True, padx=8, pady=(0, 4))
@@ -664,7 +835,39 @@ class App:
         self.scroll = ctk.CTkScrollableFrame(list_card, corner_radius=6, label_text="")
         self.scroll.pack(fill='both', expand=True, padx=6, pady=(2, 6))
 
-        # ---------- Tab2: pkg提取 ----------
+        # ---------- Tab2: 整理后 ----------
+        tab_done = self.tabview.tab("整理后")
+        # 工具条
+        dbar = ctk.CTkFrame(tab_done, corner_radius=8, height=40)
+        dbar.pack(fill='x', padx=8, pady=(6, 4))
+        dbar.pack_propagate(False)
+        self.card_frames.append(dbar)
+        ctk.CTkLabel(dbar, text="目标目录里的文件夹：", font=ctk.CTkFont(size=12)).pack(side='left', padx=(10, 4))
+        ctk.CTkButton(dbar, text="扫描整理后", width=90, height=28, command=self._scan_done).pack(side='left', padx=4)
+        ctk.CTkButton(dbar, text="全选", width=48, height=28, command=lambda: self._select_done_all(True)).pack(side='left', padx=3)
+        ctk.CTkButton(dbar, text="全不选", width=56, height=28, command=lambda: self._select_done_all(False)).pack(side='left', padx=3)
+        ctk.CTkButton(dbar, text="打开目录", width=70, height=28, command=self._open_dest).pack(side='left', padx=3)
+        # 列表
+        done_card = ctk.CTkFrame(tab_done, corner_radius=8)
+        done_card.pack(fill='both', expand=True, padx=8, pady=(2, 4))
+        self.card_frames.append(done_card)
+        self.done_scroll = ctk.CTkScrollableFrame(done_card, corner_radius=6, label_text="")
+        self.done_scroll.pack(fill='both', expand=True, padx=6, pady=6)
+        self.done_items = []
+        # 操作条：融合 / 重排
+        obar = ctk.CTkFrame(tab_done, corner_radius=8, height=40)
+        obar.pack(fill='x', padx=8, pady=(2, 6))
+        obar.pack_propagate(False)
+        self.card_frames.append(obar)
+        ctk.CTkLabel(obar, text="新文件夹名：", font=ctk.CTkFont(size=12)).pack(side='left', padx=(10, 3))
+        self.fuse_name = ctk.CTkEntry(obar, width=130, height=28, placeholder_text="融合结果")
+        self.fuse_name.pack(side='left', padx=3)
+        ctk.CTkButton(obar, text="融合选中(2-4个)", width=120, height=28,
+                      command=self._fuse_selected).pack(side='left', padx=6)
+        ctk.CTkButton(obar, text="单文件夹重排001-999", width=148, height=28,
+                      command=self._renumber_selected).pack(side='left', padx=3)
+
+        # ---------- Tab3: pkg提取 ----------
         tab_pkg = self.tabview.tab("pkg提取")
         drop_card = ctk.CTkFrame(tab_pkg, corner_radius=8, fg_color=("gray88", "gray18"))
         drop_card.pack(fill='both', expand=True, padx=8, pady=8)
@@ -689,7 +892,7 @@ class App:
         self.drag_count = ctk.CTkLabel(db, text="拖入 pkg：0 个", font=ctk.CTkFont(size=13))
         self.drag_count.pack(side='left', padx=10)
 
-        # ---------- Tab3: 日志 ----------
+        # ---------- Tab4: 日志 ----------
         tab_log = self.tabview.tab("日志")
         self.log_card = ctk.CTkFrame(tab_log, corner_radius=8)
         self.log_card.pack(fill='both', expand=True, padx=8, pady=8)
@@ -776,6 +979,102 @@ class App:
         with self._log_lock:
             self.log_box.insert('end', msg + '\n')
             self.log_box.see('end')
+
+    # ---------- 整理后 ----------
+    def _scan_done(self):
+        """扫描目标目录里的文件夹。"""
+        dest = self.dest_dir.get().strip()
+        if not os.path.isdir(dest):
+            messagebox.showwarning("提示", "目标目录不存在：" + dest)
+            return
+        self.done_items = scan_done_folders(dest)
+        self._refresh_done()
+        self._log(f"整理后：扫描到 {len(self.done_items)} 个含图片的文件夹")
+        self.status_var.set(f"整理后：{len(self.done_items)} 个文件夹")
+
+    def _refresh_done(self):
+        for w in self.done_scroll.winfo_children():
+            w.destroy()
+        for it in self.done_items:
+            row = ctk.CTkFrame(self.done_scroll, corner_radius=6, height=32, fg_color=("gray90", "gray20"))
+            row.pack(fill='x', padx=2, pady=2)
+            row.pack_propagate(False)
+            var = tk.BooleanVar(value=it.get('selected', False))
+            ctk.CTkCheckBox(row, text="", variable=var, width=28, checkbox_width=18, checkbox_height=18,
+                            command=lambda i=it, v=var: i.__setitem__('selected', v.get())).pack(side='left', padx=(8, 2))
+            ctk.CTkLabel(row, text=it['name'][:40], font=ctk.CTkFont(size=12), width=380, anchor='w').pack(side='left', padx=4)
+            ctk.CTkLabel(row, text=f"{it['count']} 张", font=ctk.CTkFont(size=12), width=70,
+                         anchor='center', text_color=("#3a7ebf", "#5da9e9")).pack(side='left', padx=4)
+
+    def _select_done_all(self, val):
+        for it in self.done_items:
+            it['selected'] = val
+        self._refresh_done()
+
+    def _fuse_selected(self):
+        """融合 2-4 个文件夹：内容去重 + 重新编号。"""
+        sel = [x for x in self.done_items if x.get('selected')]
+        if not 2 <= len(sel) <= 4:
+            messagebox.showwarning("提示", "请勾选 2 到 4 个文件夹进行融合。")
+            return
+        new_name = self.fuse_name.get().strip() or f"融合-{len(sel)}个"
+        dest = self.dest_dir.get().strip()
+        if not os.path.isdir(dest):
+            messagebox.showerror("错误", "目标目录不存在。")
+            return
+        total = sum(x['count'] for x in sel)
+        if not messagebox.askokcancel("确认融合",
+                                      f"将 {len(sel)} 个文件夹（共 {total} 张）融合：\n"
+                                      f"• 按图片内容去重（非文件名）\n"
+                                      f"• 重新编号 001、002…\n"
+                                      f"• 输出为新文件夹：{new_name}\n\n原文件夹保持不变。确定吗？"):
+            return
+        self.btn_run.configure(state='disabled')
+        self.status_var.set("正在融合去重…")
+        def work():
+            try:
+                def prog(i, n):
+                    self.root.after(0, lambda i=i, n=n: self.status_var.set(f"融合中 {i}/{n}"))
+                out, orig, uniq, dup = fuse_folders(sel, dest, new_name, prog)
+                def done():
+                    self._scan_done()
+                    self.status_var.set(f"融合完成：{orig} 张 → 去重后 {uniq} 张（删除重复 {dup} 张）")
+                    self._log(f"融合完成：{os.path.basename(out)}，{orig}→{uniq} 张，去重 {dup} 张")
+                self.root.after(0, done)
+            except Exception as e:
+                self.root.after(0, lambda: (self.status_var.set(f"融合失败：{e}"), self._log(f"融合失败：{e}")))
+            finally:
+                self.root.after(0, lambda: self.btn_run.configure(state='normal'))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _renumber_selected(self):
+        """单个文件夹图片重排为 001-999。"""
+        sel = [x for x in self.done_items if x.get('selected')]
+        if len(sel) != 1:
+            messagebox.showwarning("提示", "重排功能请只勾选 1 个文件夹。")
+            return
+        it = sel[0]
+        if not messagebox.askokcancel("确认重排",
+                                      f"将文件夹「{it['name']}」的 {it['count']} 张图片\n"
+                                      f"重新命名为 001.jpg、002.jpg…（最多 999）？\n\n此操作直接修改原文件夹。"):
+            return
+        self.btn_run.configure(state='disabled')
+        self.status_var.set("正在重排编号…")
+        def work():
+            try:
+                def prog(i, n):
+                    self.root.after(0, lambda i=i, n=n: self.status_var.set(f"重排中 {i}/{n}"))
+                _, n = renumber_folder(it['path'], prog)
+                def done():
+                    self._scan_done()
+                    self.status_var.set(f"重排完成：{n} 张图片已编号 001-{n:03d}")
+                    self._log(f"重排完成：{it['name']}，{n} 张")
+                self.root.after(0, done)
+            except Exception as e:
+                self.root.after(0, lambda: (self.status_var.set(f"重排失败：{e}"), self._log(f"重排失败：{e}")))
+            finally:
+                self.root.after(0, lambda: self.btn_run.configure(state='normal'))
+        threading.Thread(target=work, daemon=True).start()
 
     def _pick_wall_dir(self):
         d = filedialog.askdirectory(initialdir=self.wall_dir.get(), title="选择壁纸目录")
@@ -864,6 +1163,9 @@ class App:
         data = scan_wallpapers(root_dir, self.playlists)
         manual = [x for x in self.items if x.get('manual')]
         self.items = data + manual
+        # 标记已整理：按壁纸 id 查记录
+        for it in self.items:
+            it['done'] = it['id'] in self.done_records and not it.get('manual')
         self._refresh()
         n_dir = sum(1 for x in data if x['source'] == 'directories')
         n_pkg = sum(1 for x in data if x['source'] == 'pkg')
@@ -918,10 +1220,13 @@ class App:
             chk = ctk.CTkCheckBox(row, text="", variable=var, width=COL_SEL, checkbox_width=18, checkbox_height=18,
                                   command=lambda i=it, v=var: self._on_check(i, v))
             chk.pack(side='left', padx=(0, 2))
-            src = '手动' if it.get('manual') else it['source']
+            done = it.get('done', False)
+            src = '已整理' if done else ('手动' if it.get('manual') else it['source'])
+            title_text = ('[已整理] ' + it['title'])[:40] if done else it['title'][:40]
             inner = ctk.CTkFrame(row, fg_color="transparent")
             inner.pack(fill='both', padx=(0, 2))
-            ctk.CTkLabel(inner, text=it['title'][:40], font=ctk.CTkFont(size=13), width=COL_TITLE, anchor='w').pack(side='left', padx=4)
+            ctk.CTkLabel(inner, text=title_text, font=ctk.CTkFont(size=13), width=COL_TITLE, anchor='w',
+                         text_color=("#16a34a", "#4ade80") if done else None).pack(side='left', padx=4)
             grp_text = it.get('group', '')
             ctk.CTkLabel(inner, text=grp_text[:14], font=ctk.CTkFont(size=12), width=COL_GROUP, anchor='center',
                          text_color=("#3a7ebf", "#5da9e9")).pack(side='left', padx=4)
@@ -929,7 +1234,8 @@ class App:
                          text_color=("gray50", "gray60")).pack(side='left', padx=4)
             ctk.CTkLabel(inner, text=str(it['count']), font=ctk.CTkFont(size=13), width=COL_COUNT, anchor='center').pack(side='left', padx=4)
             ctk.CTkLabel(inner, text=src, font=ctk.CTkFont(size=12), width=COL_SRC, anchor='center',
-                         text_color=("#d97706", "#fbbf24") if src == 'pkg' else None).pack(side='left', padx=4)
+                         text_color=("#16a34a", "#4ade80") if done else
+                         (("#d97706", "#fbbf24") if src == 'pkg' else None)).pack(side='left', padx=4)
             self.row_widgets[id(it)] = (row, var)
 
     def _on_check(self, item, var):
@@ -1029,6 +1335,7 @@ class App:
                  f"目标目录: {dest}", f"模式: {'执行' if execute else '预览'}", ""]
         ok = fail = 0
         used = {}
+        done_map = {}   # id -> 整理后的文件夹名（用于标记已整理）
         if execute:
             os.makedirs(dest, exist_ok=True)
 
@@ -1066,6 +1373,8 @@ class App:
                                 t = os.path.join(dest, f"{final}_{n}")
                             os.rename(sp, t)
                     lines.append(f"[完成] {final} ({total}张) ← directories")
+                    if execute:
+                        done_map[it['id']] = final
                     ok += 1
                 elif it['source'] == 'pkg' and it['pkg']:
                     if execute:
@@ -1073,6 +1382,7 @@ class App:
                         final = uniq(f"{it['name']}-{n_img}P")
                         td = os.path.join(dest, final)
                         saved = extract_pkg_images(it['pkg'], td)
+                        done_map[it['id']] = final
                         lines.append(f"[完成] {final} ({len(saved)}张) ← pkg提取")
                     else:
                         final = uniq(f"{it['name']}-{it['count']}P")
@@ -1109,12 +1419,20 @@ class App:
                 f.write('\n'.join(lines))
         except Exception:
             pass
-        self.root.after(0, lambda: self._done(ok, fail, execute))
+        self.root.after(0, lambda: self._done(ok, fail, execute, done_map))
 
-    def _done(self, ok, fail, execute):
+    def _done(self, ok, fail, execute, done_map=None):
         self.btn_run.configure(state='normal')
         self.status_var.set(f"{'完成' if execute else '预览'}：成功 {ok}，失败 {fail}")
         self._log(f"{'执行' if execute else '预览'}完成：成功 {ok}，失败 {fail}")
+        # 保存已整理记录并刷新列表标记
+        if execute and done_map:
+            self.done_records.update(done_map)
+            save_done_records(self.done_records)
+            for it in self.items:
+                if it['id'] in done_map:
+                    it['done'] = True
+            self._refresh()
 
 
 def resource_path(rel):
