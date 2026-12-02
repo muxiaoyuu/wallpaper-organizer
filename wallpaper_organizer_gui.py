@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 5
+VERSION_MINOR = 6
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -537,11 +537,16 @@ def scan_wallpapers(root: str, playlists: list):
             continue
         title = read_title(wall_dir)
         name = clean_title(title, entry)
+        # 来源优先级：directories → files → pkg → 其他文件夹（扫描所有图片，排除 preview）
         dirs_path = os.path.join(wall_dir, 'directories')
+        files_path = os.path.join(wall_dir, 'files')
         subs = []
+        img_files = []
         source = '无图片'
         total = 0
         pkg_path = ''
+
+        # 1) directories（优先）
         if os.path.isdir(dirs_path):
             for sub in os.listdir(dirs_path):
                 sp = os.path.join(dirs_path, sub)
@@ -549,9 +554,18 @@ def scan_wallpapers(root: str, playlists: list):
                     c = count_images(sp)
                     subs.append((sp, c))
                     total += c
-            source = 'directories'
-        else:
-            # 找 pkg
+            if total > 0:
+                source = 'directories'
+
+        # 2) files（其次）
+        if source == '无图片' and os.path.isdir(files_path):
+            img_files = [p for p in list_images(files_path) if not is_preview(p)]
+            if img_files:
+                total = len(img_files)
+                source = 'files'
+
+        # 3) pkg 提取（然后其次）
+        if source == '无图片':
             for f in os.listdir(wall_dir):
                 if f.lower().endswith('.pkg'):
                     pkg_path = os.path.join(wall_dir, f)
@@ -559,12 +573,21 @@ def scan_wallpapers(root: str, playlists: list):
             if pkg_path:
                 total = pkg_count_tex(pkg_path)   # 只读头部
                 source = 'pkg'
+
+        # 4) 其他文件夹（最后）：递归扫描壁纸目录下所有图片，排除 preview
+        if source == '无图片':
+            img_files = [p for p in list_images(wall_dir) if not is_preview(p)]
+            if img_files:
+                total = len(img_files)
+                source = '其他'
+
         result.append({
             'id': entry,
             'dir': wall_dir,
             'title': title or entry,
             'name': name,
             'subs': subs,
+            'img_files': img_files,
             'pkg': pkg_path,
             'source': source,
             'count': total,
@@ -577,6 +600,12 @@ def scan_wallpapers(root: str, playlists: list):
 
 
 # ---------------- 整理后：文件夹融合 / 重排 ----------------
+
+def is_preview(path):
+    """判断是否预览图：preview.jpg/png/gif…（不参与整理）。"""
+    base = os.path.basename(path).lower()
+    return base.startswith('preview.') or base == 'preview'
+
 
 def list_images(folder):
     """列出文件夹内所有图片（含子目录），按名称排序。"""
@@ -1514,6 +1543,24 @@ class App:
                             ext = os.path.splitext(f)[1].lower() or '.jpg'
                             os.replace(f, os.path.join(td, f"{i:02d}{ext}"))
                     lines.append(f"[完成] {final} ({len(files)}张) ← 手动项")
+                    ok += 1
+                elif it['source'] in ('files', '其他') and it.get('img_files'):
+                    # files 文件夹 / 其他文件夹：按图片文件列表整理，重新编号
+                    files = it['img_files']
+                    final = uniq(f"{it['name']}-{len(files)}P")
+                    if execute:
+                        td = os.path.join(dest, final)
+                        n = 1
+                        while os.path.exists(td):
+                            n += 1
+                            td = os.path.join(dest, f"{final}_{n}")
+                        os.makedirs(td, exist_ok=True)
+                        for i, f in enumerate(files, 1):
+                            ext = os.path.splitext(f)[1].lower() or '.jpg'
+                            os.replace(f, os.path.join(td, f"{i:02d}{ext}"))
+                    lines.append(f"[完成] {final} ({len(files)}张) ← {it['source']}")
+                    if execute:
+                        done_map[it['id']] = final
                     ok += 1
                 elif it['source'] == 'directories' and it['subs']:
                     total = sum(c for _, c in it['subs'])
