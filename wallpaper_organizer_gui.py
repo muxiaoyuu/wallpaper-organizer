@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 4
+VERSION_MINOR = 5
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -623,18 +623,14 @@ def base_folder_name(name):
     return re.sub(r'-\d+P$', '', name, flags=re.I).strip() or name
 
 
-def fuse_folders(folders, dest, base_name, progress=None, delete_original=False, do_rename=True, custom_name=''):
-    """融合多个文件夹：图片按内容去重，可选重新编号 001...，输出到新文件夹。
-    输出名：custom_name 非空则用它；否则 = 基础名 + 实际张数P（如 XXX-35P）。
-    do_rename=True 重排 001-999；False 保留原文件名（同名加后缀）。
-    返回 (输出目录, 原始张数, 去重后张数, 跳过数, 已删除的原文件夹列表)。"""
+def unique_images(folders):
+    """汇总多个文件夹的图片并按内容去重。返回 (所有文件, 去重后文件, 文件夹路径列表)。"""
     all_files = []
     folder_paths = []
     for f in folders:
         p = f['path'] if isinstance(f, dict) else f
         folder_paths.append(p)
         all_files.extend(list_images(p))
-    total = len(all_files)
     seen = {}
     unique = []
     for p in all_files:
@@ -644,6 +640,20 @@ def fuse_folders(folders, dest, base_name, progress=None, delete_original=False,
         if h:
             seen[h] = p
         unique.append(p)
+    return all_files, unique, folder_paths
+
+
+def fuse_folders(folders, dest, base_name, progress=None, delete_original=False, do_rename=True, custom_name='', prepared=None):
+    """融合多个文件夹：图片按内容去重，可选重新编号 001...，输出到新文件夹。
+    输出名：custom_name 非空则用它；否则 = 基础名 + 实际张数P（如 XXX-35P）。
+    do_rename=True 重排 001-999；False 保留原文件名（同名加后缀）。
+    prepared: 可选 (all_files, unique, folder_paths)，避免重复计算哈希。
+    返回 (输出目录, 原始张数, 去重后张数, 跳过数, 已删除的原文件夹列表)。"""
+    if prepared is not None:
+        all_files, unique, folder_paths = prepared
+    else:
+        all_files, unique, folder_paths = unique_images(folders)
+    total = len(all_files)
     # 新文件夹名：优先用弹窗自定义名，否则保留原基础名+实际张数P
     new_name = custom_name.strip() if custom_name and custom_name.strip() else f"{base_folder_name(base_name)}-{len(unique)}P"
     out = os.path.join(dest, new_name)
@@ -1108,7 +1118,7 @@ class App:
     def _ask_fuse_options(self, n_folders, total, default_name):
         """融合确认弹窗：重命名框 + 两个勾选框（默认都勾选）。
         返回 (新文件夹名, 删除原文件夹, 重命名排序) 或 None。"""
-        result = {'ok': False, 'name': None, 'del_': True, 'rename': True}
+        result = {'ok': False, 'name': None, 'del_': False, 'rename': False}
         win = ctk.CTkToplevel(self.root)
         win.title("确认融合")
         win.geometry("460x320")
@@ -1125,8 +1135,8 @@ class App:
         entry = ctk.CTkEntry(win, width=420, height=30, font=ctk.CTkFont(size=13))
         entry.pack(padx=20)
         entry.insert(0, default_name)
-        v_del = tk.BooleanVar(value=True)
-        v_ren = tk.BooleanVar(value=True)
+        v_del = tk.BooleanVar(value=False)   # 默认不勾选删除
+        v_ren = tk.BooleanVar(value=False)   # 默认不勾选重命名排序
         ctk.CTkCheckBox(win, text="删除要融合的文件夹", variable=v_del,
                         font=ctk.CTkFont(size=13), checkbox_width=18, checkbox_height=18).pack(anchor='w', padx=24, pady=(12, 4))
         ctk.CTkCheckBox(win, text="图片重命名排序 001-999", variable=v_ren,
@@ -1157,8 +1167,13 @@ class App:
         if not os.path.isdir(dest):
             messagebox.showerror("错误", "目标目录不存在。")
             return
-        total = sum(x['count'] for x in sel)
-        default_name = base_folder_name(base_name)
+        # 先去重算出实际张数，用于默认名里的数字P（同时缓存结果避免重复哈希）
+        self.status_var.set("正在统计去重张数…")
+        self.root.update_idletasks()
+        prepared = unique_images(sel)
+        all_files, unique, _ = prepared
+        total = len(all_files)
+        default_name = f"{base_folder_name(base_name)}-{len(unique)}P"
         opts = self._ask_fuse_options(len(sel), total, default_name)
         if opts is None:
             return
@@ -1172,7 +1187,7 @@ class App:
             try:
                 def prog(i, n):
                     self.root.after(0, lambda i=i, n=n: self.status_var.set(f"融合中 {i}/{n}"))
-                out, orig, uniq, dup, deleted = fuse_folders(sel, dest, base_name, prog, del_orig, do_rename, custom_name)
+                out, orig, uniq, dup, deleted = fuse_folders(sel, dest, base_name, prog, del_orig, do_rename, custom_name, prepared)
                 def done():
                     self._scan_done()
                     extra = f"，已删除 {len(deleted)} 个原文件夹" if deleted else ""
