@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 2
+VERSION_MINOR = 3
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -205,18 +205,24 @@ FONT_SMALL = (FONT_FAMILY, FONT_SIZE - 1)
 # ---------------- 通用工具 ----------------
 
 def clean_title(title: str, fallback: str) -> str:
-    """沿用原脚本清洗规则，并把空格替换为连字符 -。"""
-    if not title:
-        return fallback
-    name = re.sub(r'\[[^\]]*\]', '', title)
-    name = re.sub(r'节选\s*\d+\s*[Pp]\s*\d*\s*[Vv]?', '', name)
-    name = re.sub(r'\d+\s*[Pp]\s*\d*\s*[Vv]?', '', name)
-    name = re.sub(r'\d+(\.\d+)?\s*(MB|GB|M|G)\b', '', name, flags=re.I)
-    name = BAD_CHARS.sub('', name)
-    name = re.sub(r'\s+', '-', name)         # 空格改为连字符 -（原为删除空格）
-    name = re.sub(r'-{2,}', '-', name)       # 合并连续连字符，避免出现 ---
-    name = name.strip('-,_.')
-    return name or fallback
+    """清洗命名：去广告/尺寸/P数；所有符号（含空格标点）替换为 -；
+    多个 - 合并为一个；只保留 文字-文字 形式（末尾 -张数P 由整理流程追加）。"""
+    def _clean(t):
+        if not t:
+            return ''
+        s = re.sub(r'\[[^\]]*\]', '', t)
+        s = re.sub(r'节选\s*\d+\s*[Pp]\s*\d*\s*[Vv]?', '', s)
+        s = re.sub(r'\d+\s*[Pp]\s*\d*\s*[Vv]?', '', s)
+        s = re.sub(r'\d+(\.\d+)?\s*(MB|GB|M|G)\b', '', s, flags=re.I)
+        # 只保留字母/数字/中日韩文字，其它（空格、标点、符号、emoji）一律换成 -
+        s = re.sub(r'[^0-9A-Za-z\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]', '-', s)
+        s = re.sub(r'-{2,}', '-', s)     # 多个 - 合并为一个
+        return s.strip('-')             # 去掉首尾 -
+    result = _clean(title)
+    if result:
+        return result
+    result = _clean(fallback)
+    return result or fallback
 
 
 def count_images(folder: str) -> int:
