@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 6
+VERSION_MINOR = 7
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -319,32 +319,6 @@ def load_playlists(config_path: str):
 
 # ---------------- pkg 提取（内嵌自 extract_pkg.py）----------------
 
-def pkg_count_tex(pkg_path: str):
-    """只读文件头统计 .tex 条目数，不解码、不全读，速度快。"""
-    try:
-        with open(pkg_path, 'rb') as f:
-            head = f.read(16)
-            if len(head) < 16 or head[4:10] != MAGIC_PREFIX:
-                return 0
-            count = struct.unpack('<I', head[12:16])[0]
-            off = 16
-            tex = 0
-            # 索引区逐条读（只 seek，不读数据区）
-            for _ in range(count):
-                nl_bytes = f.read(4)
-                if len(nl_bytes) < 4:
-                    break
-                nl = struct.unpack('<I', nl_bytes)[0]
-                name = smart_decode(f.read(nl))
-                f.read(8)  # offset + size
-                off += 4 + nl + 8
-                if name.lower().endswith('.tex'):
-                    tex += 1
-            return tex
-    except Exception:
-        return 0
-
-
 def parse_pkg(data: bytes):
     if len(data) < 16 or data[4:10] != MAGIC_PREFIX:
         raise ValueError("不是有效的 PKG 格式文件")
@@ -364,75 +338,128 @@ def parse_pkg(data: bytes):
 
 
 def parse_tex(blob: bytes):
-    if len(blob) < 46 or blob[:8] != b"TEXV0005":
+    """解析 tex 第一帧的 mip0（兼容旧调用）。"""
+    full = parse_tex_full(blob)
+    if full is None or not full['frames']:
         return None
-    off = 9
-    if blob[off:off + 8] != b"TEXI0001":
+    f = full['frames'][0]
+    return (full['image_format'], f['w'], f['h'], f['is_lz4'], f['dec_bytes'], f['data'])
+
+
+def parse_tex_full(blob: bytes):
+    """完整解析 tex：Header/Flags/imageCount/每帧 mip0。
+    返回 dict: {format, flags, w, h, image_format, is_video, frames:[{w,h,is_lz4,dec_bytes,data}]}。"""
+    if len(blob) < 60 or blob[:8] != b"TEXV0005":
         return None
-    off += 9
-    off += 28  # 7 ints
-    container = blob[off:off + 8]
-    if container not in (b"TEXB0001", b"TEXB0002", b"TEXB0003", b"TEXB0004"):
-        return None
-    off += 9
-    off += 4  # image_count
-    image_format = 0
-    if container in (b"TEXB0003", b"TEXB0004"):
-        image_format = struct.unpack("<i", blob[off:off + 4])[0]
+    try:
+        # Magic: TEXV0005\0 (9) + TEXI0001\0 (9) = 18
+        if blob[9:17] != b"TEXI0001":
+            return None
+        fmt, flags, tex_w, tex_h, img_w, img_h, unk = struct.unpack("<7i", blob[18:46])
+        container = blob[46:54]
+        if container not in (b"TEXB0001", b"TEXB0002", b"TEXB0003", b"TEXB0004"):
+            return None
+        off = 55
+        image_count = struct.unpack("<i", blob[off:off + 4])[0]
         off += 4
-        if container == b"TEXB0004":
-            off += 4  # is_video
-    mip_count = struct.unpack("<i", blob[off:off + 4])[0]
-    off += 4
-    if mip_count <= 0:
+        image_format = -1
+        is_video = 0
+        if container in (b"TEXB0003", b"TEXB0004"):
+            image_format = struct.unpack("<i", blob[off:off + 4])[0]
+            off += 4
+            if container == b"TEXB0004":
+                is_video = struct.unpack("<i", blob[off:off + 4])[0]
+                off += 4
+        # TEXB0001/0002 没有 image_count 字段（老版本），需回退
+        if image_count <= 0 or image_count > 10000:
+            image_count = 1
+            off = 55   # 老版本直接从 55 开始是 mip_count
+        frames = []
+        for _ in range(image_count):
+            mip_count = struct.unpack("<i", blob[off:off + 4])[0]
+            off += 4
+            mip0 = None
+            for mi in range(mip_count):
+                mw, mh, is_lz4, dec_bytes, byte_count = struct.unpack("<5i", blob[off:off + 20])
+                off += 20
+                data = blob[off:off + byte_count]
+                off += byte_count
+                if mi == 0:
+                    mip0 = {'w': mw, 'h': mh, 'is_lz4': is_lz4,
+                            'dec_bytes': dec_bytes, 'data': data}
+            if mip0 is not None:
+                frames.append(mip0)
+        return {'format': fmt, 'flags': flags, 'w': img_w, 'h': img_h,
+                'image_format': image_format, 'is_video': is_video, 'frames': frames}
+    except Exception:
         return None
-    mip_w, mip_h, is_lz4, dec_bytes, byte_count = struct.unpack("<5i", blob[off:off + 20])
-    off += 20
-    return image_format, mip_w, mip_h, is_lz4, dec_bytes, blob[off:off + byte_count]
 
 
-def tex_to_image(tex_data: bytes):
-    info = parse_tex(tex_data)
-    if info is None:
-        return None
-    image_format, w, h, is_lz4, dec_bytes, mip_bytes = info
-    if image_format in (13, 2):
+# FreeImage 格式子集：13=PNG 2=JPEG 25=GIF 35=WEBP 31=MP4 -1=raw
+EMBEDDED_EXT = {13: '.png', 2: '.jpg', 25: '.gif', 35: '.webp', 31: '.mp4'}
+
+
+def decode_tex_frame(full, frame):
+    """解码 tex 的一帧。返回 (PIL.Image, ext) 或 (原始bytes, ext) 或 None。"""
+    image_format = full['image_format']
+    w, h = frame['w'], frame['h']
+    data = frame['data']
+    # 视频纹理：mip 数据本身就是 MP4
+    if full['is_video'] == 1 or (full['flags'] & 32):
+        return data, '.mp4'
+    # 内嵌完整图片格式（PNG/JPEG/GIF/WEBP/MP4）
+    if image_format in EMBEDDED_EXT:
+        ext = EMBEDDED_EXT[image_format]
+        if ext == '.mp4':
+            return data, ext
         if _Image is None:
             return None
         try:
-            img = _Image.open(io.BytesIO(mip_bytes))
+            img = _Image.open(io.BytesIO(data))
             img.load()
-            return img, (".png" if image_format == 13 else ".jpg")
+            return img.convert('RGBA'), ext
         except Exception:
             return None
+    # raw 像素数据
     if image_format == -1:
-        raw = mip_bytes
-        if is_lz4:
+        raw = data
+        if frame['is_lz4']:
             if _lz4 is None:
                 return None
             try:
-                raw = _lz4.decompress(mip_bytes, uncompressed_size=dec_bytes)
+                raw = _lz4.decompress(data, uncompressed_size=frame['dec_bytes'])
             except Exception:
                 return None
         if _Image is None:
             return None
-        fmt = struct.unpack("<i", tex_data[18:22])[0]
-        if fmt == 0:
-            img = _Image.frombytes("RGBA", (w, h), raw)
-        elif fmt == 7:
-            img = _dxt_decode(raw, w, h, 1)
-        elif fmt == 6:
-            img = _dxt_decode(raw, w, h, 3)
-        elif fmt == 4:
-            img = _dxt_decode(raw, w, h, 5)
-        elif fmt == 8:
-            img = _Image.frombytes("LA", (w, h), raw)
-        elif fmt == 9:
-            img = _Image.frombytes("L", (w, h), raw)
-        else:
+        fmt = full['format']
+        try:
+            if fmt == 0:
+                img = _Image.frombytes("RGBA", (w, h), raw)
+            elif fmt == 7:
+                img = _dxt_decode(raw, w, h, 1)
+            elif fmt == 6:
+                img = _dxt_decode(raw, w, h, 3)
+            elif fmt == 4:
+                img = _dxt_decode(raw, w, h, 5)
+            elif fmt == 8:
+                img = _Image.frombytes("LA", (w, h), raw)
+            elif fmt == 9:
+                img = _Image.frombytes("L", (w, h), raw)
+            else:
+                return None
+            return (img, '.png') if img is not None else None
+        except Exception:
             return None
-        return img, ".png"
     return None
+
+
+def tex_to_image(tex_data: bytes):
+    """兼容旧调用：返回第一帧 (PIL.Image, ext)。"""
+    full = parse_tex_full(tex_data)
+    if full is None or not full['frames']:
+        return None
+    return decode_tex_frame(full, full['frames'][0])
 
 
 def _dxt_decode(data, width, height, dxt_type):
@@ -488,8 +515,31 @@ def _dxt_decode(data, width, height, dxt_type):
     return _Image.frombytes("RGBA", (width, height), bytes(out))
 
 
-def extract_pkg_images(pkg_path: str, out_dir: str, start_idx: int = 1):
-    """从 pkg 提取所有图片到 out_dir，命名 01.ext、02.ext…，返回保存路径列表。"""
+# 可直接原样提取的文件扩展名（图片 / 动图 / 视频 / 音频）
+RAW_MEDIA_EXT = {
+    '.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff',  # 图片/动图
+    '.mp4', '.webm', '.avi', '.mov', '.mkv',                              # 视频
+}
+
+
+def _write_media(out_dir, idx, ext, payload):
+    """写一个媒体文件，返回路径；payload 为 PIL.Image 或 bytes。"""
+    fname = f"{idx:03d}{ext}"
+    fp = os.path.join(out_dir, fname)
+    try:
+        if hasattr(payload, 'save'):
+            payload.save(fp)
+        else:
+            with open(fp, 'wb') as f:
+                f.write(payload)
+        return fp
+    except Exception:
+        return None
+
+
+def extract_pkg_media(pkg_path: str, out_dir: str, start_idx: int = 1):
+    """从 pkg 提取图片、动图、视频、音频到 out_dir，命名 001.ext…
+    返回 (保存路径列表, 统计dict)。"""
     global _lz4, _Image
     if _Image is None or _lz4 is None:
         raise RuntimeError("缺少依赖 pillow / lz4")
@@ -500,22 +550,92 @@ def extract_pkg_images(pkg_path: str, out_dir: str, start_idx: int = 1):
     pos = data_off
     saved = []
     idx = start_idx
+    stats = {'image': 0, 'animation': 0, 'video': 0, 'audio': 0}
     for name, size in entries:
         blob = data[pos:pos + size]
         pos += size
-        if name.lower().endswith('.tex'):
-            result = tex_to_image(blob)
-            if result is not None:
-                img, ext = result
-                fname = f"{idx:02d}{ext}"
-                fp = os.path.join(out_dir, fname)
+        lower = name.lower()
+        ext = os.path.splitext(lower)[1]
+        if lower.endswith('.tex'):
+            full = parse_tex_full(blob)
+            if full is None or not full['frames']:
+                continue
+            frames = full['frames']
+            decoded = [decode_tex_frame(full, fr) for fr in frames]
+            decoded = [d for d in decoded if d is not None]
+            if not decoded:
+                continue
+            is_video = full['is_video'] == 1 or bool(full['flags'] & 32)
+            first = decoded[0][0]
+            # 视频纹理：直接写 mp4
+            if is_video or (isinstance(first, bytes) and first[:4] in (b'\x00\x00\x00\x18', b'\x1a\x45\xdf\xa3')):
+                fp = _write_media(out_dir, idx, '.mp4', decoded[0][0])
+                if fp:
+                    saved.append(fp); idx += 1; stats['video'] += 1
+            # 多帧 GIF 动图：合成 GIF
+            elif len(decoded) > 1 and all(hasattr(d[0], 'save') for d in decoded):
+                imgs = [d[0] for d in decoded]
+                dur = 100
+                fp = os.path.join(out_dir, f"{idx:03d}.gif")
                 try:
-                    img.save(fp)
-                    saved.append(fp)
-                    idx += 1
+                    imgs[0].save(fp, save_all=True, append_images=imgs[1:],
+                                 duration=dur, loop=0, disposal=2)
+                    saved.append(fp); idx += 1; stats['animation'] += 1
                 except Exception:
-                    pass
+                    # 合成失败则逐帧导出
+                    for im in imgs:
+                        fp2 = _write_media(out_dir, idx, '.png', im)
+                        if fp2:
+                            saved.append(fp2); idx += 1; stats['image'] += 1
+            else:
+                payload, dext = decoded[0]
+                fp = _write_media(out_dir, idx, dext, payload)
+                if fp:
+                    saved.append(fp); idx += 1
+                    stats['image'] += 1
+        elif ext in RAW_MEDIA_EXT:
+            payload = blob
+            fp = _write_media(out_dir, idx, ext, payload)
+            if fp:
+                saved.append(fp); idx += 1
+                if ext in ('.gif', '.webp'):
+                    stats['animation'] += 1
+                elif ext in ('.mp4', '.webm', '.avi', '.mov', '.mkv'):
+                    stats['video'] += 1
+                else:
+                    stats['image'] += 1
+    return saved, stats
+
+
+def extract_pkg_images(pkg_path: str, out_dir: str, start_idx: int = 1):
+    """兼容旧调用：只返回保存路径列表（含图片/动图/视频/音频）。"""
+    saved, _ = extract_pkg_media(pkg_path, out_dir, start_idx)
     return saved
+
+
+def pkg_count_media(pkg_path: str):
+    """只读 pkg 头部，统计可提取的媒体条目数（图片/动图/视频/音频）。"""
+    try:
+        with open(pkg_path, 'rb') as f:
+            head = f.read(16)
+            if len(head) < 16 or head[4:10] != MAGIC_PREFIX:
+                return 0
+            count = struct.unpack('<I', head[12:16])[0]
+            media = 0
+            f.seek(16)
+            for _ in range(count):
+                nl_bytes = f.read(4)
+                if len(nl_bytes) < 4:
+                    break
+                nl = struct.unpack('<I', nl_bytes)[0]
+                name = smart_decode(f.read(nl))
+                f.read(8)  # offset + size
+                lower = name.lower()
+                if lower.endswith('.tex') or os.path.splitext(lower)[1] in RAW_MEDIA_EXT:
+                    media += 1
+            return media
+    except Exception:
+        return 0
 
 
 # ---------------- 扫描壁纸 ----------------
@@ -571,7 +691,7 @@ def scan_wallpapers(root: str, playlists: list):
                     pkg_path = os.path.join(wall_dir, f)
                     break
             if pkg_path:
-                total = pkg_count_tex(pkg_path)   # 只读头部
+                total = pkg_count_media(pkg_path)   # 只读头部
                 source = 'pkg'
 
         # 4) 其他文件夹（最后）：递归扫描壁纸目录下所有图片，排除 preview
@@ -955,7 +1075,7 @@ class App:
         self.card_frames.append(drop_card)
         self.drop_label = ctk.CTkLabel(
             drop_card,
-            text="把 .pkg 文件拖到这里（可多个）\n\n提取图片到  目标目录\\包名\\01.jpg、02.png…",
+            text="把 .pkg 文件拖到这里（可多个）\n\n提取图片/动图/视频到  目标目录\\包名\\\n001.jpg、002.gif、003.mp4…",
             font=ctk.CTkFont(size=15), corner_radius=10, height=150,
             fg_color=("gray82", "gray22"))
         self.drop_label.pack(fill='both', expand=True, padx=12, pady=(12, 8))
@@ -1579,12 +1699,13 @@ class App:
                     ok += 1
                 elif it['source'] == 'pkg' and it['pkg']:
                     if execute:
-                        n_img = pkg_count_tex(it['pkg'])
+                        n_img = pkg_count_media(it['pkg'])
                         final = uniq(f"{it['name']}-{n_img}P")
                         td = os.path.join(dest, final)
-                        saved = extract_pkg_images(it['pkg'], td)
+                        saved, stats = extract_pkg_media(it['pkg'], td)
                         done_map[it['id']] = final
-                        lines.append(f"[完成] {final} ({len(saved)}张) ← pkg提取")
+                        media_info = f"图{stats['image']}/动{stats['animation']}/视{stats['video']}"
+                        lines.append(f"[完成] {final} ({len(saved)}份: {media_info}) ← pkg提取")
                     else:
                         final = uniq(f"{it['name']}-{it['count']}P")
                         lines.append(f"[预览] {final} (~{it['count']}张) ← pkg提取")
@@ -1602,10 +1723,11 @@ class App:
                 final = uniq(clean_title(base, base))
                 if execute:
                     td = os.path.join(dest, final)
-                    saved = extract_pkg_images(p, td)
-                    lines.append(f"[完成] {final}/ ({len(saved)}张) ← 拖拽pkg")
+                    saved, stats = extract_pkg_media(p, td)
+                    media_info = f"图{stats['image']}/动{stats['animation']}/视{stats['video']}"
+                    lines.append(f"[完成] {final}/ ({len(saved)}份: {media_info}) ← 拖拽pkg")
                 else:
-                    n = pkg_count_tex(p)
+                    n = pkg_count_media(p)
                     lines.append(f"[预览] {final}/ (~{n}张) ← 拖拽pkg")
                 ok += 1
             except Exception as e:
