@@ -20,6 +20,7 @@ import sys
 import json
 import io
 import hashlib
+import shutil
 import struct
 import queue
 import threading
@@ -39,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 0
+VERSION_MINOR = 1
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -611,12 +612,21 @@ def file_md5(path):
         return None
 
 
-def fuse_folders(folders, dest, new_name, progress=None):
-    """融合 2-4 个文件夹：图片按内容去重、重新编号 001..., 输出到新文件夹。
-    返回 (输出目录, 原始张数, 去重后张数, 跳过数)。"""
+def base_folder_name(name):
+    """从文件夹名去掉末尾的 -数字P，得到基础名。如 NinJa-28P → NinJa。"""
+    return re.sub(r'-\d+P$', '', name, flags=re.I).strip() or name
+
+
+def fuse_folders(folders, dest, base_name, progress=None, delete_original=False):
+    """融合多个文件夹：图片按内容去重、重新编号 001..., 输出到新文件夹。
+    输出名 = 基础名 + 实际张数P（如 XXX-35P）。
+    返回 (输出目录, 原始张数, 去重后张数, 跳过数, 已删除的原文件夹列表)。"""
     all_files = []
+    folder_paths = []
     for f in folders:
-        all_files.extend(list_images(f['path'] if isinstance(f, dict) else f))
+        p = f['path'] if isinstance(f, dict) else f
+        folder_paths.append(p)
+        all_files.extend(list_images(p))
     total = len(all_files)
     seen = {}
     unique = []
@@ -627,12 +637,13 @@ def fuse_folders(folders, dest, new_name, progress=None):
         if h:
             seen[h] = p
         unique.append(p)
+    # 新文件夹名：保留原基础名，改图片数量P
+    new_name = f"{base_folder_name(base_name)}-{len(unique)}P"
     out = os.path.join(dest, new_name)
     n = 1
-    base = new_name
     while os.path.exists(out):
         n += 1
-        out = os.path.join(dest, f"{base}_{n}")
+        out = os.path.join(dest, f"{new_name}_{n}")
     os.makedirs(out, exist_ok=True)
     for i, src in enumerate(unique, 1):
         ext = os.path.splitext(src)[1].lower() or '.jpg'
@@ -641,7 +652,20 @@ def fuse_folders(folders, dest, new_name, progress=None):
             fd.write(fs.read())
         if progress:
             progress(i, len(unique))
-    return out, total, len(unique), total - len(unique)
+    # 融合后删除原文件夹（可选，默认勾选）
+    deleted = []
+    if delete_original:
+        for p in folder_paths:
+            ap = os.path.abspath(p)
+            ao = os.path.abspath(out)
+            if ap == ao or ao.startswith(ap + os.sep) or ap.startswith(ao + os.sep):
+                continue   # 安全：不删输出目录或其祖先
+            try:
+                shutil.rmtree(p)
+                deleted.append(p)
+            except Exception:
+                pass
+    return out, total, len(unique), total - len(unique), deleted
 
 
 def renumber_folder(folder, progress=None):
@@ -859,10 +883,10 @@ class App:
         obar.pack(fill='x', padx=8, pady=(2, 6))
         obar.pack_propagate(False)
         self.card_frames.append(obar)
-        ctk.CTkLabel(obar, text="新文件夹名：", font=ctk.CTkFont(size=12)).pack(side='left', padx=(10, 3))
-        self.fuse_name = ctk.CTkEntry(obar, width=130, height=28, placeholder_text="融合结果")
-        self.fuse_name.pack(side='left', padx=3)
-        ctk.CTkButton(obar, text="融合选中(2-4个)", width=120, height=28,
+        self.del_after_fuse = tk.BooleanVar(value=True)   # 融合后删除原文件夹，默认勾选
+        ctk.CTkCheckBox(obar, text="融合后删除原文件夹", variable=self.del_after_fuse,
+                        font=ctk.CTkFont(size=12), checkbox_width=18, checkbox_height=18).pack(side='left', padx=(10, 4))
+        ctk.CTkButton(obar, text="融合选中", width=90, height=28,
                       command=self._fuse_selected).pack(side='left', padx=6)
         ctk.CTkButton(obar, text="单文件夹重排001-999", width=148, height=28,
                       command=self._renumber_selected).pack(side='left', padx=3)
@@ -1012,22 +1036,25 @@ class App:
         self._refresh_done()
 
     def _fuse_selected(self):
-        """融合 2-4 个文件夹：内容去重 + 重新编号。"""
+        """融合选中的文件夹：内容去重 + 重新编号 + 可删原文件夹。"""
         sel = [x for x in self.done_items if x.get('selected')]
-        if not 2 <= len(sel) <= 4:
-            messagebox.showwarning("提示", "请勾选 2 到 4 个文件夹进行融合。")
+        if len(sel) < 2:
+            messagebox.showwarning("提示", "请至少勾选 2 个文件夹进行融合。")
             return
-        new_name = self.fuse_name.get().strip() or f"融合-{len(sel)}个"
+        base_name = sel[0]['name']   # 保留第一个文件夹名，改图片数量P
+        del_orig = self.del_after_fuse.get()
         dest = self.dest_dir.get().strip()
         if not os.path.isdir(dest):
             messagebox.showerror("错误", "目标目录不存在。")
             return
         total = sum(x['count'] for x in sel)
+        del_msg = "• 融合后删除原文件夹" if del_orig else "• 保留原文件夹"
         if not messagebox.askokcancel("确认融合",
                                       f"将 {len(sel)} 个文件夹（共 {total} 张）融合：\n"
                                       f"• 按图片内容去重（非文件名）\n"
                                       f"• 重新编号 001、002…\n"
-                                      f"• 输出为新文件夹：{new_name}\n\n原文件夹保持不变。确定吗？"):
+                                      f"• 新文件夹名：{base_folder_name(base_name)}-实际张数P\n"
+                                      f"{del_msg}\n\n确定吗？"):
             return
         self.btn_run.configure(state='disabled')
         self.status_var.set("正在融合去重…")
@@ -1035,11 +1062,12 @@ class App:
             try:
                 def prog(i, n):
                     self.root.after(0, lambda i=i, n=n: self.status_var.set(f"融合中 {i}/{n}"))
-                out, orig, uniq, dup = fuse_folders(sel, dest, new_name, prog)
+                out, orig, uniq, dup, deleted = fuse_folders(sel, dest, base_name, prog, del_orig)
                 def done():
                     self._scan_done()
-                    self.status_var.set(f"融合完成：{orig} 张 → 去重后 {uniq} 张（删除重复 {dup} 张）")
-                    self._log(f"融合完成：{os.path.basename(out)}，{orig}→{uniq} 张，去重 {dup} 张")
+                    extra = f"，已删除 {len(deleted)} 个原文件夹" if deleted else ""
+                    self.status_var.set(f"融合完成：{orig} 张 → {uniq} 张（去重 {dup} 张）{extra}")
+                    self._log(f"融合完成：{os.path.basename(out)}，{orig}→{uniq} 张，去重 {dup} 张{extra}")
                 self.root.after(0, done)
             except Exception as e:
                 self.root.after(0, lambda: (self.status_var.set(f"融合失败：{e}"), self._log(f"融合失败：{e}")))
