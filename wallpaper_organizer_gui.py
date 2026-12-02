@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 3
+VERSION_MINOR = 4
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -623,9 +623,9 @@ def base_folder_name(name):
     return re.sub(r'-\d+P$', '', name, flags=re.I).strip() or name
 
 
-def fuse_folders(folders, dest, base_name, progress=None, delete_original=False, do_rename=True):
+def fuse_folders(folders, dest, base_name, progress=None, delete_original=False, do_rename=True, custom_name=''):
     """融合多个文件夹：图片按内容去重，可选重新编号 001...，输出到新文件夹。
-    输出名 = 基础名 + 实际张数P（如 XXX-35P）。
+    输出名：custom_name 非空则用它；否则 = 基础名 + 实际张数P（如 XXX-35P）。
     do_rename=True 重排 001-999；False 保留原文件名（同名加后缀）。
     返回 (输出目录, 原始张数, 去重后张数, 跳过数, 已删除的原文件夹列表)。"""
     all_files = []
@@ -644,8 +644,8 @@ def fuse_folders(folders, dest, base_name, progress=None, delete_original=False,
         if h:
             seen[h] = p
         unique.append(p)
-    # 新文件夹名：保留原基础名，改图片数量P
-    new_name = f"{base_folder_name(base_name)}-{len(unique)}P"
+    # 新文件夹名：优先用弹窗自定义名，否则保留原基础名+实际张数P
+    new_name = custom_name.strip() if custom_name and custom_name.strip() else f"{base_folder_name(base_name)}-{len(unique)}P"
     out = os.path.join(dest, new_name)
     n = 1
     while os.path.exists(out):
@@ -902,10 +902,12 @@ class App:
         obar.pack(fill='x', padx=8, pady=(2, 6))
         obar.pack_propagate(False)
         self.card_frames.append(obar)
+        ctk.CTkButton(obar, text="重命名", width=72, height=28,
+                      command=self._rename_folder).pack(side='left', padx=(10, 4))
         ctk.CTkButton(obar, text="融合选中", width=90, height=28,
-                      command=self._fuse_selected).pack(side='left', padx=(10, 6))
+                      command=self._fuse_selected).pack(side='left', padx=4)
         ctk.CTkButton(obar, text="单文件夹重排001-999", width=148, height=28,
-                      command=self._renumber_selected).pack(side='left', padx=3)
+                      command=self._renumber_selected).pack(side='left', padx=4)
 
         # ---------- Tab3: pkg提取 ----------
         tab_pkg = self.tabview.tab("pkg提取")
@@ -1051,42 +1053,98 @@ class App:
             it['selected'] = val
         self._refresh_done()
 
-    def _ask_fuse_options(self, n_folders, total, new_name_hint):
-        """融合确认弹窗：两个勾选框（默认都勾选），返回 (删除原文件夹, 重命名排序) 或 None。"""
-        result = {'ok': False, 'del_': True, 'rename': True}
+    def _rename_folder(self):
+        """重命名选中的单个文件夹。"""
+        sel = [x for x in self.done_items if x.get('selected')]
+        if len(sel) != 1:
+            messagebox.showwarning("提示", "重命名请只勾选 1 个文件夹。")
+            return
+        it = sel[0]
         win = ctk.CTkToplevel(self.root)
-        win.title("确认融合")
-        win.geometry("440x260")
+        win.title("重命名文件夹")
+        win.geometry("420x160")
         win.resizable(False, False)
         win.transient(self.root)
-        # 居中
         win.update_idletasks()
-        x = self.root.winfo_x() + (self.root.winfo_width() - 440) // 2
-        y = self.root.winfo_y() + (self.root.winfo_height() - 260) // 2
+        x = self.root.winfo_x() + (self.root.winfo_width() - 420) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - 160) // 2
         win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-        ctk.CTkLabel(win, text="确认融合", font=ctk.CTkFont(size=17, weight="bold")).pack(anchor='w', padx=20, pady=(18, 6))
-        info = (f"将 {n_folders} 个文件夹（共 {total} 张）按图片内容去重，\n"
-                f"输出到新文件夹：{new_name_hint}")
-        ctk.CTkLabel(win, text=info, font=ctk.CTkFont(size=12), justify='left').pack(anchor='w', padx=20, pady=(0, 12))
+        ctk.CTkLabel(win, text="新文件夹名：", font=ctk.CTkFont(size=13)).pack(anchor='w', padx=20, pady=(16, 4))
+        entry = ctk.CTkEntry(win, width=340, height=30, font=ctk.CTkFont(size=13))
+        entry.pack(padx=20)
+        entry.insert(0, it['name'])
+        entry.select_range(0, 'end')
+        result = {'name': None}
+        def on_ok():
+            result['name'] = entry.get().strip()
+            win.destroy()
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.pack(fill='x', padx=20, pady=(14, 0))
+        ctk.CTkButton(btns, text="确定", width=80, height=30, command=on_ok).pack(side='right', padx=6)
+        ctk.CTkButton(btns, text="取消", width=70, height=30, fg_color="transparent",
+                      command=win.destroy).pack(side='right')
+        entry.focus_set()
+        win.grab_set()
+        win.wait_window()
+        new_name = result['name']
+        if not new_name or new_name == it['name']:
+            return
+        if any(c in new_name for c in '\\/:*?"<>|'):
+            messagebox.showerror("错误", "文件夹名不能包含 \\ / : * ? \" < > | 这些字符。")
+            return
+        dest = os.path.dirname(it['path'])
+        target = os.path.join(dest, new_name)
+        if os.path.exists(target):
+            messagebox.showerror("错误", "同名文件夹已存在：" + new_name)
+            return
+        try:
+            os.rename(it['path'], target)
+            self._scan_done()
+            self.status_var.set(f"已重命名：{it['name']} → {new_name}")
+            self._log(f"重命名文件夹：{it['name']} → {new_name}")
+        except Exception as e:
+            messagebox.showerror("错误", f"重命名失败：{e}")
+
+    def _ask_fuse_options(self, n_folders, total, default_name):
+        """融合确认弹窗：重命名框 + 两个勾选框（默认都勾选）。
+        返回 (新文件夹名, 删除原文件夹, 重命名排序) 或 None。"""
+        result = {'ok': False, 'name': None, 'del_': True, 'rename': True}
+        win = ctk.CTkToplevel(self.root)
+        win.title("确认融合")
+        win.geometry("460x320")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.update_idletasks()
+        x = self.root.winfo_x() + (self.root.winfo_width() - 460) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - 320) // 2
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        ctk.CTkLabel(win, text="确认融合", font=ctk.CTkFont(size=17, weight="bold")).pack(anchor='w', padx=20, pady=(14, 4))
+        ctk.CTkLabel(win, text=f"将 {n_folders} 个文件夹（共 {total} 张）按图片内容去重后融合。",
+                     font=ctk.CTkFont(size=12)).pack(anchor='w', padx=20, pady=(0, 10))
+        ctk.CTkLabel(win, text="新文件夹名：", font=ctk.CTkFont(size=12)).pack(anchor='w', padx=20, pady=(0, 3))
+        entry = ctk.CTkEntry(win, width=420, height=30, font=ctk.CTkFont(size=13))
+        entry.pack(padx=20)
+        entry.insert(0, default_name)
         v_del = tk.BooleanVar(value=True)
         v_ren = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(win, text="删除要融合的文件夹", variable=v_del,
-                        font=ctk.CTkFont(size=13), checkbox_width=18, checkbox_height=18).pack(anchor='w', padx=24, pady=5)
+                        font=ctk.CTkFont(size=13), checkbox_width=18, checkbox_height=18).pack(anchor='w', padx=24, pady=(12, 4))
         ctk.CTkCheckBox(win, text="图片重命名排序 001-999", variable=v_ren,
-                        font=ctk.CTkFont(size=13), checkbox_width=18, checkbox_height=18).pack(anchor='w', padx=24, pady=5)
+                        font=ctk.CTkFont(size=13), checkbox_width=18, checkbox_height=18).pack(anchor='w', padx=24, pady=4)
         btns = ctk.CTkFrame(win, fg_color="transparent")
-        btns.pack(fill='x', padx=20, pady=(18, 0))
+        btns.pack(fill='x', padx=20, pady=(14, 0))
         def on_ok():
-            result.update(ok=True, del_=v_del.get(), rename=v_ren.get())
+            result.update(ok=True, name=entry.get().strip(), del_=v_del.get(), rename=v_ren.get())
             win.destroy()
         ctk.CTkButton(btns, text="确定融合", width=100, height=32, command=on_ok).pack(side='right', padx=6)
         ctk.CTkButton(btns, text="取消", width=76, height=32, fg_color="transparent",
                       command=win.destroy).pack(side='right')
+        entry.focus_set()
         win.grab_set()
         win.wait_window()
         if not result['ok']:
             return None
-        return result['del_'], result['rename']
+        return result['name'] or default_name, result['del_'], result['rename']
 
     def _fuse_selected(self):
         """融合选中的文件夹：弹窗勾选删除原文件夹 / 重命名排序。"""
@@ -1100,18 +1158,21 @@ class App:
             messagebox.showerror("错误", "目标目录不存在。")
             return
         total = sum(x['count'] for x in sel)
-        new_name_hint = f"{base_folder_name(base_name)}-实际张数P"
-        opts = self._ask_fuse_options(len(sel), total, new_name_hint)
+        default_name = base_folder_name(base_name)
+        opts = self._ask_fuse_options(len(sel), total, default_name)
         if opts is None:
             return
-        del_orig, do_rename = opts
+        custom_name, del_orig, do_rename = opts
+        if any(c in custom_name for c in '\\/:*?"<>|'):
+            messagebox.showerror("错误", "文件夹名不能包含 \\ / : * ? \" < > | 这些字符。")
+            return
         self.btn_run.configure(state='disabled')
         self.status_var.set("正在融合去重…")
         def work():
             try:
                 def prog(i, n):
                     self.root.after(0, lambda i=i, n=n: self.status_var.set(f"融合中 {i}/{n}"))
-                out, orig, uniq, dup, deleted = fuse_folders(sel, dest, base_name, prog, del_orig, do_rename)
+                out, orig, uniq, dup, deleted = fuse_folders(sel, dest, base_name, prog, del_orig, do_rename, custom_name)
                 def done():
                     self._scan_done()
                     extra = f"，已删除 {len(deleted)} 个原文件夹" if deleted else ""
