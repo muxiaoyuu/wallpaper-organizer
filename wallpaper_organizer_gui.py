@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 11
+VERSION_MINOR = 12
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -1024,15 +1024,18 @@ class App:
         head = ctk.CTkFrame(list_card, fg_color=("gray75", "gray25"), corner_radius=6, height=32)
         head.pack(fill='x', padx=6, pady=(2, 2))
         head.pack_propagate(False)
-        # 表头：除"壁纸名称"左对齐外，其余全部居中
-        head_inner = ctk.CTkFrame(head, fg_color="transparent")
-        head_inner.pack(fill='both', padx=(10, 2))
-        heads = [("选", COL_SEL, (0, 2), 'center'), ("壁纸名称", COL_TITLE, 4, 'w'),
-                 ("wallpaper内的分组", COL_GROUP, 4, 'center'), ("ID", COL_ID, 4, 'center'),
-                 ("图片数", COL_COUNT, 4, 'center'), ("来源", COL_SRC, 4, 'center')]
-        for text, w, pad, anch in heads:
-            ctk.CTkLabel(head_inner, text=text, font=ctk.CTkFont(size=13, weight="bold"),
-                         width=w, anchor=anch).pack(side='left', padx=pad)
+        # 表头用原生 tk，列宽与行完全一致，保证对齐
+        _hc = self._row_colors()
+        _head_bg = '#d1d5db' if self.theme == 'light' else '#404040'
+        head_inner = tk.Frame(head, bg=_head_bg)
+        head_inner.pack(fill='both', padx=(8, 2))
+        _hf = ("Microsoft YaHei UI", 10, "bold")
+        # 与行结构对齐：勾选占位 + 相同列宽/间距
+        tk.Frame(head_inner, width=18, height=18, bg=_head_bg).pack(side='left', padx=(6, 2))
+        for text, w, anch, pad in [("壁纸名称", 54, 'w', (4, 2)), ("wallpaper内的分组", 16, 'center', 2),
+                                   ("ID", 14, 'center', 2), ("图片数", 7, 'center', 2), ("来源", 10, 'center', 2)]:
+            tk.Label(head_inner, text=text, font=_hf, fg=_hc['fg'], bg=_head_bg,
+                     width=w, anchor=anch).pack(side='left', padx=pad)
 
         self.scroll = ctk.CTkScrollableFrame(list_card, corner_radius=6, label_text="")
         self.scroll.pack(fill='both', expand=True, padx=6, pady=(2, 6))
@@ -1275,26 +1278,39 @@ class App:
             messagebox.showerror("错误", f"重命名失败：{e}")
 
     def _batch_rename(self):
-        """多文件夹批量改名：统一加文字（前缀/后缀）或删除字数（开头/末尾）。"""
-        sel = [x for x in self.done_items if x.get('selected')]
-        if len(sel) < 2:
-            messagebox.showwarning("提示", "批量改名请勾选至少 2 个文件夹。")
+        """多文件夹批量改名：弹窗内勾选文件夹，统一加文字或删文字/字数。"""
+        all_items = list(self.done_items)
+        if not all_items:
+            messagebox.showwarning("提示", "整理后还没有文件夹。")
             return
         modes = ['删编号字段', '删文字', '加文字-开头', '加文字-末尾', '删字数-开头', '删字数-末尾']
         result = {'ok': False, 'mode': modes[0], 'value': ''}
         win = ctk.CTkToplevel(self.root)
         win.title("批量改名")
-        win.geometry("520x330")
+        win.geometry("560x560")
         win.resizable(False, False)
         win.transient(self.root)
         win.update_idletasks()
-        x = self.root.winfo_x() + (self.root.winfo_width() - 520) // 2
-        y = self.root.winfo_y() + (self.root.winfo_height() - 330) // 2
+        x = self.root.winfo_x() + (self.root.winfo_width() - 560) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - 560) // 2
         win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-        ctk.CTkLabel(win, text=f"批量改名（已选 {len(sel)} 个文件夹）",
-                     font=ctk.CTkFont(size=16, weight="bold")).pack(anchor='w', padx=20, pady=(14, 8))
+        ctk.CTkLabel(win, text=f"批量改名（勾选要改名的文件夹，默认全不选）",
+                     font=ctk.CTkFont(size=15, weight="bold")).pack(anchor='w', padx=20, pady=(12, 6))
+        # 文件夹勾选列表：原生 tk Listbox 多选，默认不勾选
+        list_frame = ctk.CTkFrame(win, fg_color="transparent")
+        list_frame.pack(fill='both', expand=True, padx=20)
+        lc = self._row_colors()
+        listbox = tk.Listbox(list_frame, selectmode='multiple', font=("Microsoft YaHei UI", 10),
+                             bg=lc['bg'], fg=lc['fg'], selectbackground='#3a7ebf',
+                             selectforeground='#ffffff', activestyle='none', height=12)
+        sb = tk.Scrollbar(list_frame, orient='vertical', command=listbox.yview)
+        listbox.configure(yscrollcommand=sb.set)
+        listbox.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        for it in all_items:
+            listbox.insert('end', it['name'])
         row1 = ctk.CTkFrame(win, fg_color="transparent")
-        row1.pack(fill='x', padx=20)
+        row1.pack(fill='x', padx=20, pady=(8, 0))
         ctk.CTkLabel(row1, text="方式：", font=ctk.CTkFont(size=12)).pack(side='left')
         mode_var = tk.StringVar(value=modes[0])
         ctk.CTkComboBox(row1, values=modes, variable=mode_var, width=150, height=28).pack(side='left', padx=6)
@@ -1336,20 +1352,28 @@ class App:
         def on_change(*_):
             m = mode_var.get()
             v = entry.get().strip()
-            sample = sel[0]['name']
+            picked = listbox.curselection()
+            sample = all_items[picked[0]]['name'] if picked else all_items[0]['name']
             out = calc_name(sample, m, v) if v else None
-            preview.configure(text=f"预览：{sample}  →  {out}" if out is not None else "预览：（输入文字或数字）")
+            n_sel = len(picked)
+            preview.configure(text=(f"已勾选 {n_sel} 个 | 预览：{sample}  →  {out}"
+                                    if out is not None else f"已勾选 {n_sel} 个 | 预览：（输入文字或数字）"))
 
         mode_var.trace_add('write', on_change)
         entry.bind('<KeyRelease>', on_change)
+        listbox.bind('<<ListboxSelect>>', on_change)
         on_change()
         btns = ctk.CTkFrame(win, fg_color="transparent")
         btns.pack(fill='x', padx=20, pady=(16, 0))
         def on_ok():
+            picked = listbox.curselection()
+            if not picked:
+                messagebox.showwarning("提示", "请先在列表里勾选要改名的文件夹。", parent=win)
+                return
             if not entry.get().strip():
                 messagebox.showwarning("提示", "请输入文字或字数。", parent=win)
                 return
-            result.update(ok=True, mode=mode_var.get(), value=entry.get().strip())
+            result.update(ok=True, mode=mode_var.get(), value=entry.get().strip(), picked=list(picked))
             win.destroy()
         ctk.CTkButton(btns, text="确定改名", width=100, height=32, command=on_ok).pack(side='right', padx=6)
         ctk.CTkButton(btns, text="取消", width=76, height=32, fg_color="transparent",
@@ -1363,6 +1387,7 @@ class App:
         if '删字数' in mode and (not val.isdigit() or int(val) < 1):
             messagebox.showerror("错误", "删除字数请输入正整数。")
             return
+        sel = [all_items[i] for i in result['picked'] if 0 <= i < len(all_items)]
         done = skipped = 0
         for it in sel:
             new_name = calc_name(it['name'], mode, val)
@@ -1637,16 +1662,26 @@ class App:
         return {'bg': '#2b2b2b', 'fg': '#e5e7eb', 'group': '#5da9e9',
                 'id': '#9ca3af', 'done': '#4ade80', 'pkg': '#fbbf24'}
 
+    def _draw_check(self, canvas, checked, c):
+        """在 Canvas 上绘制勾选框：选中蓝底白勾（同上个版本），未选中灰色空框。"""
+        canvas.delete('all')
+        fill = '#3a7ebf' if checked else c['bg']
+        outline = '#5da9e9' if checked else c['id']
+        canvas.create_rectangle(2, 2, 16, 16, fill=fill, outline=outline, width=1)
+        if checked:
+            canvas.create_line(5, 9, 8, 12, 13, 5, fill='#ffffff', width=2)
+        canvas._checked = checked
+
     def _make_row(self, it):
-        """创建一行控件（原生 tk，速度快），返回 (row, var, labels, chk)。"""
+        """创建一行控件（原生 tk，速度快），返回 (row, var, labels, chk_canvas)。"""
         c = self._row_colors()
         row = tk.Frame(self.scroll, height=34, bg=c['bg'])
         row.pack(fill='x', padx=2, pady=1)
         row.pack_propagate(False)
         var = tk.BooleanVar(value=it.get('selected', False))
-        chk = tk.Checkbutton(row, variable=var, bg=c['bg'], activebackground=c['bg'],
-                             selectcolor=c['bg'], highlightthickness=0, bd=0)
-        chk.pack(side='left', padx=(6, 2))
+        chk_canvas = tk.Canvas(row, width=18, height=18, bg=c['bg'], highlightthickness=0, bd=0)
+        chk_canvas.pack(side='left', padx=(6, 2))
+        self._draw_check(chk_canvas, var.get(), c)
         font = ("Microsoft YaHei UI", 10)
         l_title = tk.Label(row, text="", font=font, fg=c['fg'], bg=c['bg'], anchor='w', width=54)
         l_title.pack(side='left', padx=(4, 2))
@@ -1658,14 +1693,21 @@ class App:
         l_cnt.pack(side='left', padx=2)
         l_src = tk.Label(row, text="", font=font, fg=c['fg'], bg=c['bg'], anchor='center', width=10)
         l_src.pack(side='left', padx=2)
-        return (row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk)
+        return (row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk_canvas)
 
     def _update_row(self, it, widgets, bind_item):
         """更新一行的显示（复用控件，不重建）。"""
-        row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk = widgets
+        row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk_canvas = widgets
         c = self._row_colors()
         var.set(it.get('selected', False))
-        chk.configure(command=lambda i=it, v=var: self._on_check(i, v))
+        self._draw_check(chk_canvas, var.get(), c)
+        # 点击 canvas 切换勾选：更新外观 + 回调（回调绑定当前 item）
+        chk_canvas.configure(cursor='hand2')
+        def on_click(event=None, i=it, v=var, cv=chk_canvas):
+            v.set(not v.get())
+            self._draw_check(cv, v.get(), self._row_colors())
+            self._on_check(i, v)
+        chk_canvas.bind('<Button-1>', on_click)
         done = it.get('done', False)
         src = '已整理' if done else ('手动' if it.get('manual') else it['source'])
         title_text = ('[已整理] ' + it['title'])[:40] if done else it['title'][:40]
