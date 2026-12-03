@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 9
+VERSION_MINOR = 10
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -1272,7 +1272,7 @@ class App:
         if len(sel) < 2:
             messagebox.showwarning("提示", "批量改名请勾选至少 2 个文件夹。")
             return
-        modes = ['删文字', '加文字-开头', '加文字-末尾', '删字数-开头', '删字数-末尾']
+        modes = ['删编号字段', '删文字', '加文字-开头', '加文字-末尾', '删字数-开头', '删字数-末尾']
         result = {'ok': False, 'mode': modes[0], 'value': ''}
         win = ctk.CTkToplevel(self.root)
         win.title("批量改名")
@@ -1291,13 +1291,22 @@ class App:
         mode_var = tk.StringVar(value=modes[0])
         ctk.CTkComboBox(row1, values=modes, variable=mode_var, width=150, height=28).pack(side='left', padx=6)
         ctk.CTkLabel(row1, text="文字/字数：", font=ctk.CTkFont(size=12)).pack(side='left', padx=(10, 4))
-        entry = ctk.CTkEntry(row1, width=150, height=28, placeholder_text="要加/删的文字 或 字数")
+        entry = ctk.CTkEntry(row1, width=150, height=28, placeholder_text="删编号填 No-123，其它填文字/字数")
         entry.pack(side='left')
         preview = ctk.CTkLabel(win, text="", font=ctk.CTkFont(size=12),
                                text_color=("#3a7ebf", "#5da9e9"), justify='left', wraplength=470)
         preview.pack(anchor='w', padx=20, pady=(14, 4))
 
         def calc_name(name, mode, val):
+            if mode == '删编号字段':
+                # 输入模板如 No-123 / no-123：把其中的数字段替换为 \d+，自动识别同模式字段并删除（忽略大小写）
+                pattern = re.sub(r'\d+', r'\\d+', re.escape(val))
+                try:
+                    out = re.sub(pattern, '', name, flags=re.I)
+                except re.error:
+                    return None
+                out = re.sub(r'-{2,}', '-', out).strip('-')   # 合并多余连字符
+                return out
             if mode == '删文字':
                 return name.replace(val, '')
             if mode == '加文字-开头':
