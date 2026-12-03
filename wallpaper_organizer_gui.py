@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 10
+VERSION_MINOR = 11
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -1140,6 +1140,10 @@ class App:
             except Exception:
                 pass
             self._log("已切换：浅色（白色背景）")
+            try:
+                self._refresh()   # 原生 tk 行不跟随 CTk 主题，需重绘颜色
+            except Exception:
+                pass
         else:
             self.theme = "dark"
             ctk.set_appearance_mode("dark")
@@ -1154,6 +1158,10 @@ class App:
             except Exception:
                 pass
             self._log("已切换：深色")
+            try:
+                self._refresh()
+            except Exception:
+                pass
 
     def _switch_tab(self, name):
         """切换标签页并更新标题栏按钮选中态。"""
@@ -1621,38 +1629,100 @@ class App:
             out.append(it)
         return out
 
-    def _refresh(self):
-        for w in self.scroll.winfo_children():
-            w.destroy()
-        self.row_widgets.clear()
-        for it in self._visible_items():
-            row = ctk.CTkFrame(self.scroll, corner_radius=6, height=36, fg_color=("gray90", "gray20"))
-            row.pack(fill='x', padx=2, pady=2)
-            row.pack_propagate(False)
-            var = tk.BooleanVar(value=it.get('selected', False))
-            chk = ctk.CTkCheckBox(row, text="", variable=var, width=COL_SEL, checkbox_width=18, checkbox_height=18,
-                                  command=lambda i=it, v=var: self._on_check(i, v))
-            chk.pack(side='left', padx=(0, 2))
-            done = it.get('done', False)
-            src = '已整理' if done else ('手动' if it.get('manual') else it['source'])
-            title_text = ('[已整理] ' + it['title'])[:40] if done else it['title'][:40]
-            inner = ctk.CTkFrame(row, fg_color="transparent")
-            inner.pack(fill='both', padx=(0, 2))
-            ctk.CTkLabel(inner, text=title_text, font=ctk.CTkFont(size=13), width=COL_TITLE, anchor='w',
-                         text_color=("#16a34a", "#4ade80") if done else None).pack(side='left', padx=4)
-            grp_text = it.get('group', '')
-            ctk.CTkLabel(inner, text=grp_text[:14], font=ctk.CTkFont(size=12), width=COL_GROUP, anchor='center',
-                         text_color=("#3a7ebf", "#5da9e9")).pack(side='left', padx=4)
-            ctk.CTkLabel(inner, text=it['id'], font=ctk.CTkFont(size=12), width=COL_ID, anchor='center',
-                         text_color=("gray50", "gray60")).pack(side='left', padx=4)
-            ctk.CTkLabel(inner, text=str(it['count']), font=ctk.CTkFont(size=13), width=COL_COUNT, anchor='center').pack(side='left', padx=4)
-            ctk.CTkLabel(inner, text=src, font=ctk.CTkFont(size=12), width=COL_SRC, anchor='center',
-                         text_color=("#16a34a", "#4ade80") if done else
-                         (("#d97706", "#fbbf24") if src == 'pkg' else None)).pack(side='left', padx=4)
-            self.row_widgets[id(it)] = (row, var)
+    def _row_colors(self):
+        """当前主题下行背景/文字色（原生 tk 控件用）。"""
+        if self.theme == 'light':
+            return {'bg': '#ffffff', 'fg': '#1f2937', 'group': '#2563eb',
+                    'id': '#6b7280', 'done': '#16a34a', 'pkg': '#d97706'}
+        return {'bg': '#2b2b2b', 'fg': '#e5e7eb', 'group': '#5da9e9',
+                'id': '#9ca3af', 'done': '#4ade80', 'pkg': '#fbbf24'}
 
-    def _on_check(self, item, var):
-        item['selected'] = var.get()
+    def _make_row(self, it):
+        """创建一行控件（原生 tk，速度快），返回 (row, var, labels, chk)。"""
+        c = self._row_colors()
+        row = tk.Frame(self.scroll, height=34, bg=c['bg'])
+        row.pack(fill='x', padx=2, pady=1)
+        row.pack_propagate(False)
+        var = tk.BooleanVar(value=it.get('selected', False))
+        chk = tk.Checkbutton(row, variable=var, bg=c['bg'], activebackground=c['bg'],
+                             selectcolor=c['bg'], highlightthickness=0, bd=0)
+        chk.pack(side='left', padx=(6, 2))
+        font = ("Microsoft YaHei UI", 10)
+        l_title = tk.Label(row, text="", font=font, fg=c['fg'], bg=c['bg'], anchor='w', width=54)
+        l_title.pack(side='left', padx=(4, 2))
+        l_grp = tk.Label(row, text="", font=font, fg=c['group'], bg=c['bg'], anchor='center', width=16)
+        l_grp.pack(side='left', padx=2)
+        l_id = tk.Label(row, text="", font=font, fg=c['id'], bg=c['bg'], anchor='center', width=14)
+        l_id.pack(side='left', padx=2)
+        l_cnt = tk.Label(row, text="", font=font, fg=c['fg'], bg=c['bg'], anchor='center', width=7)
+        l_cnt.pack(side='left', padx=2)
+        l_src = tk.Label(row, text="", font=font, fg=c['fg'], bg=c['bg'], anchor='center', width=10)
+        l_src.pack(side='left', padx=2)
+        return (row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk)
+
+    def _update_row(self, it, widgets, bind_item):
+        """更新一行的显示（复用控件，不重建）。"""
+        row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk = widgets
+        c = self._row_colors()
+        var.set(it.get('selected', False))
+        chk.configure(command=lambda i=it, v=var: self._on_check(i, v))
+        done = it.get('done', False)
+        src = '已整理' if done else ('手动' if it.get('manual') else it['source'])
+        title_text = ('[已整理] ' + it['title'])[:40] if done else it['title'][:40]
+        l_title.configure(text=title_text, fg=c['done'] if done else c['fg'], bg=c['bg'])
+        l_grp.configure(text=it.get('group', '')[:14], bg=c['bg'])
+        l_id.configure(text=it['id'], bg=c['bg'])
+        l_cnt.configure(text=str(it['count']), bg=c['bg'])
+        l_src.configure(text=src,
+                        fg=c['done'] if done else (c['pkg'] if src == 'pkg' else c['fg']), bg=c['bg'])
+        row.configure(bg=c['bg'])
+
+    def _refresh(self):
+        """增量刷新：控件数量不变时只更新文本，避免大列表卡顿。"""
+        vis = self._visible_items()
+        old = list(self.row_widgets.values())   # 按创建顺序
+        n = len(vis)
+        # 数量变化 → 重建（增删行）。分批渲染，避免一次性绘制几百行卡死界面
+        if len(old) != n:
+            for w in self.scroll.winfo_children():
+                w.destroy()
+            self.row_widgets.clear()
+            self._render_token = getattr(self, '_render_token', 0) + 1
+            self._render_pending = True
+            self._render_batch(vis, 0, self._render_token)
+            return
+        if getattr(self, '_render_pending', False):
+            # 上一批还没渲染完 → 取消它，按新结果重建
+            self._render_token += 1
+            for w in self.scroll.winfo_children():
+                w.destroy()
+            self.row_widgets.clear()
+            self._render_batch(vis, 0, self._render_token)
+            return
+        # 数量相同 → 复用：按当前顺序更新每行
+        for it, w in zip(vis, old):
+            self._update_row(it, w, it)
+        # 重置字典键（顺序对齐）
+        self.row_widgets = {id(it): w for it, w in zip(vis, old)}
+
+    def _render_batch(self, vis, start, token):
+        """分批渲染行：每批 60 行，避免一次性绘制卡顿。token 用于取消过期批次。"""
+        if token != getattr(self, '_render_token', 0):
+            return   # 已有新的刷新请求，放弃这一批
+        BATCH = 60
+        end = min(start + BATCH, len(vis))
+        for it in vis[start:end]:
+            w = self._make_row(it)
+            self._update_row(it, w, it)
+            self.row_widgets[id(it)] = w
+        if end < len(vis):
+            self.root.after(30, lambda: self._render_batch(vis, end, token))
+        else:
+            self._render_pending = False
+
+    def _on_check(self, item, var=None):
+        if var is not None:
+            item['selected'] = var.get()
 
     def _select_all(self, val):
         for it in self._visible_items():
