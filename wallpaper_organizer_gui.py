@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 8
+VERSION_MINOR = 9
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -1272,7 +1272,7 @@ class App:
         if len(sel) < 2:
             messagebox.showwarning("提示", "批量改名请勾选至少 2 个文件夹。")
             return
-        modes = ['加文字-开头', '加文字-末尾', '删字数-开头', '删字数-末尾']
+        modes = ['删文字', '加文字-开头', '加文字-末尾', '删字数-开头', '删字数-末尾']
         result = {'ok': False, 'mode': modes[0], 'value': ''}
         win = ctk.CTkToplevel(self.root)
         win.title("批量改名")
@@ -1291,13 +1291,15 @@ class App:
         mode_var = tk.StringVar(value=modes[0])
         ctk.CTkComboBox(row1, values=modes, variable=mode_var, width=150, height=28).pack(side='left', padx=6)
         ctk.CTkLabel(row1, text="文字/字数：", font=ctk.CTkFont(size=12)).pack(side='left', padx=(10, 4))
-        entry = ctk.CTkEntry(row1, width=150, height=28, placeholder_text="加的文字 或 删除字数")
+        entry = ctk.CTkEntry(row1, width=150, height=28, placeholder_text="要加/删的文字 或 字数")
         entry.pack(side='left')
         preview = ctk.CTkLabel(win, text="", font=ctk.CTkFont(size=12),
                                text_color=("#3a7ebf", "#5da9e9"), justify='left', wraplength=470)
         preview.pack(anchor='w', padx=20, pady=(14, 4))
 
         def calc_name(name, mode, val):
+            if mode == '删文字':
+                return name.replace(val, '')
             if mode == '加文字-开头':
                 return val + name
             if mode == '加文字-末尾':
