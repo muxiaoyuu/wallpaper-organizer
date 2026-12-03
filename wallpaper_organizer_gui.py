@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 12
+VERSION_MINOR = 13
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -738,17 +738,28 @@ def list_images(folder):
     return out
 
 
+def natural_key(s):
+    """Windows 资源管理器式自然排序：数字按数值，文本不区分大小写。"""
+    return [(0, int(t), '') if t.isdigit() else (1, 0, t.lower()) for t in re.split(r'(\d+)', s)]
+
+
 def scan_done_folders(dest):
-    """扫描目标目录里含图片的文件夹。"""
+    """扫描目标目录里含图片的文件夹；排序同 Windows 资源管理器；默认删除空文件夹。"""
     result = []
     if not os.path.isdir(dest):
         return result
-    for name in sorted(os.listdir(dest)):
+    for name in sorted(os.listdir(dest), key=natural_key):
         path = os.path.join(dest, name)
         if not os.path.isdir(path):
             continue
         files = list_images(path)
         if not files:
+            # 默认删除空文件夹（不含任何图片），避免干扰
+            try:
+                if not os.listdir(path):
+                    os.rmdir(path)
+            except Exception:
+                pass
             continue
         result.append({'name': name, 'path': path, 'count': len(files),
                        'files': files, 'selected': False})
@@ -895,6 +906,7 @@ class App:
         self.config_path = tk.StringVar(value=cfg)
         self.group_var = tk.StringVar(value='全部')
         self.search_var = tk.StringVar()
+        self.done_search_var = tk.StringVar()   # 整理后页搜索
         self.status_var = tk.StringVar(value="就绪 — 点【扫描壁纸】开始，或把 scene.pkg 拖到下方区域")
 
         self.items = []
@@ -977,6 +989,7 @@ class App:
 
         # 工具条（紧贴路径卡片，紧凑）
         bar = ctk.CTkFrame(self.root, corner_radius=8, height=40)
+        self.top_bar = bar
         bar.pack(fill='x', padx=12, pady=(2, 4))
         bar.pack_propagate(False)
         self.card_frames.append(bar)
@@ -1052,6 +1065,11 @@ class App:
         ctk.CTkButton(dbar, text="全选", width=48, height=28, command=lambda: self._select_done_all(True)).pack(side='left', padx=3)
         ctk.CTkButton(dbar, text="全不选", width=56, height=28, command=lambda: self._select_done_all(False)).pack(side='left', padx=3)
         ctk.CTkButton(dbar, text="打开目录", width=70, height=28, command=self._open_dest).pack(side='left', padx=3)
+        # 整理后页搜索（按文件夹名）
+        self.done_search_var.trace_add('write', lambda *_: self._refresh_done())
+        ctk.CTkLabel(dbar, text="搜索：", font=ctk.CTkFont(size=12)).pack(side='left', padx=(12, 2))
+        ctk.CTkEntry(dbar, textvariable=self.done_search_var, width=180, height=28,
+                     placeholder_text="文件夹名").pack(side='left', padx=2)
         # 列表
         done_card = ctk.CTkFrame(tab_done, corner_radius=8)
         done_card.pack(fill='both', expand=True, padx=8, pady=(2, 4))
@@ -1169,6 +1187,12 @@ class App:
     def _switch_tab(self, name):
         """切换标签页并更新标题栏按钮选中态。"""
         try:
+            # 整理后页隐藏全局分组/搜索工具条，让内容整体上移
+            if getattr(self, 'top_bar', None) is not None:
+                if name == "整理后":
+                    self.top_bar.pack_forget()
+                elif not self.top_bar.winfo_manager():
+                    self.top_bar.pack(fill='x', padx=12, pady=(2, 4), before=self.tabview)
             self.tabview.set(name)
             for n, b in self.tab_buttons.items():
                 if n == name:
@@ -1209,7 +1233,9 @@ class App:
     def _refresh_done(self):
         for w in self.done_scroll.winfo_children():
             w.destroy()
-        for it in self.done_items:
+        kw = self.done_search_var.get().strip().lower()
+        shown = [it for it in self.done_items if not kw or kw in it['name'].lower()]
+        for it in shown:
             row = ctk.CTkFrame(self.done_scroll, corner_radius=6, height=32, fg_color=("gray90", "gray20"))
             row.pack(fill='x', padx=2, pady=2)
             row.pack_propagate(False)
