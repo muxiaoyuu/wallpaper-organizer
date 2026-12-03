@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 13
+VERSION_MINOR = 14
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -1304,39 +1304,26 @@ class App:
             messagebox.showerror("错误", f"重命名失败：{e}")
 
     def _batch_rename(self):
-        """多文件夹批量改名：弹窗内勾选文件夹，统一加文字或删文字/字数。"""
-        all_items = list(self.done_items)
-        if not all_items:
-            messagebox.showwarning("提示", "整理后还没有文件夹。")
+        """多文件夹批量改名：对页面已勾选的文件夹统一加文字或删文字/字数。"""
+        sel = [x for x in self.done_items if x.get('selected')]
+        if len(sel) < 2:
+            messagebox.showwarning("提示", "批量改名请先在整理后页勾选至少 2 个文件夹。")
             return
         modes = ['删编号字段', '删文字', '加文字-开头', '加文字-末尾', '删字数-开头', '删字数-末尾']
-        result = {'ok': False, 'mode': modes[0], 'value': ''}
+        result = {'ok': False, 'mode': modes[0], 'value': '', 'keep': False}
         win = ctk.CTkToplevel(self.root)
         win.title("批量改名")
-        win.geometry("560x560")
+        win.geometry("560x300")
         win.resizable(False, False)
         win.transient(self.root)
         win.update_idletasks()
         x = self.root.winfo_x() + (self.root.winfo_width() - 560) // 2
-        y = self.root.winfo_y() + (self.root.winfo_height() - 560) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - 300) // 2
         win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-        ctk.CTkLabel(win, text=f"批量改名（勾选要改名的文件夹，默认全不选）",
-                     font=ctk.CTkFont(size=15, weight="bold")).pack(anchor='w', padx=20, pady=(12, 6))
-        # 文件夹勾选列表：原生 tk Listbox 多选，默认不勾选
-        list_frame = ctk.CTkFrame(win, fg_color="transparent")
-        list_frame.pack(fill='both', expand=True, padx=20)
-        lc = self._row_colors()
-        listbox = tk.Listbox(list_frame, selectmode='multiple', font=("Microsoft YaHei UI", 10),
-                             bg=lc['bg'], fg=lc['fg'], selectbackground='#3a7ebf',
-                             selectforeground='#ffffff', activestyle='none', height=12)
-        sb = tk.Scrollbar(list_frame, orient='vertical', command=listbox.yview)
-        listbox.configure(yscrollcommand=sb.set)
-        listbox.pack(side='left', fill='both', expand=True)
-        sb.pack(side='right', fill='y')
-        for it in all_items:
-            listbox.insert('end', it['name'])
+        ctk.CTkLabel(win, text=f"批量改名（已勾选 {len(sel)} 个文件夹）",
+                     font=ctk.CTkFont(size=15, weight="bold")).pack(anchor='w', padx=20, pady=(14, 8))
         row1 = ctk.CTkFrame(win, fg_color="transparent")
-        row1.pack(fill='x', padx=20, pady=(8, 0))
+        row1.pack(fill='x', padx=20)
         ctk.CTkLabel(row1, text="方式：", font=ctk.CTkFont(size=12)).pack(side='left')
         mode_var = tk.StringVar(value=modes[0])
         ctk.CTkComboBox(row1, values=modes, variable=mode_var, width=150, height=28).pack(side='left', padx=6)
@@ -1346,6 +1333,10 @@ class App:
         preview = ctk.CTkLabel(win, text="", font=ctk.CTkFont(size=12),
                                text_color=("#3a7ebf", "#5da9e9"), justify='left', wraplength=470)
         preview.pack(anchor='w', padx=20, pady=(14, 4))
+        # 选项：改名后仍保持选中（默认不勾选），方便继续改名
+        v_keep = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(win, text="重命名后仍保持选中（方便继续改名）", variable=v_keep,
+                        font=ctk.CTkFont(size=12), checkbox_width=18, checkbox_height=18).pack(anchor='w', padx=20, pady=(6, 0))
 
         def calc_name(name, mode, val):
             if mode == '删编号字段':
@@ -1378,28 +1369,21 @@ class App:
         def on_change(*_):
             m = mode_var.get()
             v = entry.get().strip()
-            picked = listbox.curselection()
-            sample = all_items[picked[0]]['name'] if picked else all_items[0]['name']
+            sample = sel[0]['name']
             out = calc_name(sample, m, v) if v else None
-            n_sel = len(picked)
-            preview.configure(text=(f"已勾选 {n_sel} 个 | 预览：{sample}  →  {out}"
-                                    if out is not None else f"已勾选 {n_sel} 个 | 预览：（输入文字或数字）"))
+            preview.configure(text=(f"预览：{sample}  →  {out}"
+                                    if out is not None else "预览：（输入文字或数字）"))
 
         mode_var.trace_add('write', on_change)
         entry.bind('<KeyRelease>', on_change)
-        listbox.bind('<<ListboxSelect>>', on_change)
         on_change()
         btns = ctk.CTkFrame(win, fg_color="transparent")
         btns.pack(fill='x', padx=20, pady=(16, 0))
         def on_ok():
-            picked = listbox.curselection()
-            if not picked:
-                messagebox.showwarning("提示", "请先在列表里勾选要改名的文件夹。", parent=win)
-                return
             if not entry.get().strip():
                 messagebox.showwarning("提示", "请输入文字或字数。", parent=win)
                 return
-            result.update(ok=True, mode=mode_var.get(), value=entry.get().strip(), picked=list(picked))
+            result.update(ok=True, mode=mode_var.get(), value=entry.get().strip(), keep=v_keep.get())
             win.destroy()
         ctk.CTkButton(btns, text="确定改名", width=100, height=32, command=on_ok).pack(side='right', padx=6)
         ctk.CTkButton(btns, text="取消", width=76, height=32, fg_color="transparent",
@@ -1410,26 +1394,36 @@ class App:
         if not result['ok']:
             return
         mode, val = result['mode'], result['value']
+        keep = result['keep']
         if '删字数' in mode and (not val.isdigit() or int(val) < 1):
             messagebox.showerror("错误", "删除字数请输入正整数。")
             return
-        sel = [all_items[i] for i in result['picked'] if 0 <= i < len(all_items)]
+        renamed = []   # 成功改名的文件夹所在的父目录 + 新名字
         done = skipped = 0
         for it in sel:
             new_name = calc_name(it['name'], mode, val)
             if not new_name or new_name == it['name'] or any(c in new_name for c in '\\/:*?"<>|'):
                 skipped += 1
                 continue
-            target = os.path.join(os.path.dirname(it['path']), new_name)
+            parent = os.path.dirname(it['path'])
+            target = os.path.join(parent, new_name)
             if os.path.exists(target):
                 skipped += 1
                 continue
             try:
                 os.rename(it['path'], target)
+                renamed.append((parent, new_name))
                 done += 1
             except Exception:
                 skipped += 1
         self._scan_done()
+        if keep and renamed:
+            # 保持改名后的文件夹仍为勾选状态，方便继续改名
+            keep_set = set(new_name for _, new_name in renamed)
+            for it in self.done_items:
+                if it['name'] in keep_set:
+                    it['selected'] = True
+            self._refresh_done()
         self.status_var.set(f"批量改名完成：成功 {done} 个，跳过 {skipped} 个")
         self._log(f"批量改名（{mode} {val}）：成功 {done}，跳过 {skipped}")
 
