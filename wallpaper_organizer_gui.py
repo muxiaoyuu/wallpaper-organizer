@@ -40,7 +40,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 7
+VERSION_MINOR = 8
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -1063,6 +1063,8 @@ class App:
         self.card_frames.append(obar)
         ctk.CTkButton(obar, text="重命名", width=72, height=28,
                       command=self._rename_folder).pack(side='left', padx=(10, 4))
+        ctk.CTkButton(obar, text="批量改名", width=80, height=28,
+                      command=self._batch_rename).pack(side='left', padx=4)
         ctk.CTkButton(obar, text="融合选中", width=90, height=28,
                       command=self._fuse_selected).pack(side='left', padx=4)
         ctk.CTkButton(obar, text="单文件夹重排001-999", width=148, height=28,
@@ -1264,10 +1266,107 @@ class App:
         except Exception as e:
             messagebox.showerror("错误", f"重命名失败：{e}")
 
+    def _batch_rename(self):
+        """多文件夹批量改名：统一加文字（前缀/后缀）或删除字数（开头/末尾）。"""
+        sel = [x for x in self.done_items if x.get('selected')]
+        if len(sel) < 2:
+            messagebox.showwarning("提示", "批量改名请勾选至少 2 个文件夹。")
+            return
+        modes = ['加文字-开头', '加文字-末尾', '删字数-开头', '删字数-末尾']
+        result = {'ok': False, 'mode': modes[0], 'value': ''}
+        win = ctk.CTkToplevel(self.root)
+        win.title("批量改名")
+        win.geometry("520x330")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.update_idletasks()
+        x = self.root.winfo_x() + (self.root.winfo_width() - 520) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - 330) // 2
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        ctk.CTkLabel(win, text=f"批量改名（已选 {len(sel)} 个文件夹）",
+                     font=ctk.CTkFont(size=16, weight="bold")).pack(anchor='w', padx=20, pady=(14, 8))
+        row1 = ctk.CTkFrame(win, fg_color="transparent")
+        row1.pack(fill='x', padx=20)
+        ctk.CTkLabel(row1, text="方式：", font=ctk.CTkFont(size=12)).pack(side='left')
+        mode_var = tk.StringVar(value=modes[0])
+        ctk.CTkComboBox(row1, values=modes, variable=mode_var, width=150, height=28).pack(side='left', padx=6)
+        ctk.CTkLabel(row1, text="文字/字数：", font=ctk.CTkFont(size=12)).pack(side='left', padx=(10, 4))
+        entry = ctk.CTkEntry(row1, width=150, height=28, placeholder_text="加的文字 或 删除字数")
+        entry.pack(side='left')
+        preview = ctk.CTkLabel(win, text="", font=ctk.CTkFont(size=12),
+                               text_color=("#3a7ebf", "#5da9e9"), justify='left', wraplength=470)
+        preview.pack(anchor='w', padx=20, pady=(14, 4))
+
+        def calc_name(name, mode, val):
+            if mode == '加文字-开头':
+                return val + name
+            if mode == '加文字-末尾':
+                return name + val
+            try:
+                n = int(val)
+            except ValueError:
+                return None
+            if n < 0:
+                return None
+            if mode == '删字数-开头':
+                return name[n:]
+            if mode == '删字数-末尾':
+                return name[:len(name) - n] if n <= len(name) else ''
+            return None
+
+        def on_change(*_):
+            m = mode_var.get()
+            v = entry.get().strip()
+            sample = sel[0]['name']
+            out = calc_name(sample, m, v) if v else None
+            preview.configure(text=f"预览：{sample}  →  {out}" if out is not None else "预览：（输入文字或数字）")
+
+        mode_var.trace_add('write', on_change)
+        entry.bind('<KeyRelease>', on_change)
+        on_change()
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.pack(fill='x', padx=20, pady=(16, 0))
+        def on_ok():
+            if not entry.get().strip():
+                messagebox.showwarning("提示", "请输入文字或字数。", parent=win)
+                return
+            result.update(ok=True, mode=mode_var.get(), value=entry.get().strip())
+            win.destroy()
+        ctk.CTkButton(btns, text="确定改名", width=100, height=32, command=on_ok).pack(side='right', padx=6)
+        ctk.CTkButton(btns, text="取消", width=76, height=32, fg_color="transparent",
+                      command=win.destroy).pack(side='right')
+        entry.focus_set()
+        win.grab_set()
+        win.wait_window()
+        if not result['ok']:
+            return
+        mode, val = result['mode'], result['value']
+        if '删字数' in mode and (not val.isdigit() or int(val) < 1):
+            messagebox.showerror("错误", "删除字数请输入正整数。")
+            return
+        done = skipped = 0
+        for it in sel:
+            new_name = calc_name(it['name'], mode, val)
+            if not new_name or new_name == it['name'] or any(c in new_name for c in '\\/:*?"<>|'):
+                skipped += 1
+                continue
+            target = os.path.join(os.path.dirname(it['path']), new_name)
+            if os.path.exists(target):
+                skipped += 1
+                continue
+            try:
+                os.rename(it['path'], target)
+                done += 1
+            except Exception:
+                skipped += 1
+        self._scan_done()
+        self.status_var.set(f"批量改名完成：成功 {done} 个，跳过 {skipped} 个")
+        self._log(f"批量改名（{mode} {val}）：成功 {done}，跳过 {skipped}")
+
     def _ask_fuse_options(self, n_folders, total, default_name):
-        """融合确认弹窗：重命名框 + 两个勾选框（默认都勾选）。
+        """融合确认弹窗：重命名框 + 两个勾选框（删除默认勾选，重命名默认不勾选）。
         返回 (新文件夹名, 删除原文件夹, 重命名排序) 或 None。"""
-        result = {'ok': False, 'name': None, 'del_': False, 'rename': False}
+        result = {'ok': False, 'name': None, 'del_': True, 'rename': False}
         win = ctk.CTkToplevel(self.root)
         win.title("确认融合")
         win.geometry("460x320")
@@ -1284,7 +1383,7 @@ class App:
         entry = ctk.CTkEntry(win, width=420, height=30, font=ctk.CTkFont(size=13))
         entry.pack(padx=20)
         entry.insert(0, default_name)
-        v_del = tk.BooleanVar(value=False)   # 默认不勾选删除
+        v_del = tk.BooleanVar(value=True)    # 默认勾选删除要融合的文件夹
         v_ren = tk.BooleanVar(value=False)   # 默认不勾选重命名排序
         ctk.CTkCheckBox(win, text="删除要融合的文件夹", variable=v_del,
                         font=ctk.CTkFont(size=13), checkbox_width=18, checkbox_height=18).pack(anchor='w', padx=24, pady=(12, 4))
