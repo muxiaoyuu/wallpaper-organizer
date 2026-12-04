@@ -42,7 +42,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 16
+VERSION_MINOR = 17
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -1097,7 +1097,7 @@ class App:
         self.sort_btn.pack(side='left', padx=3)
         # 整理后页搜索（按文件夹名）
         self.done_search_var.trace_add('write', lambda *_: self._refresh_done())
-        ctk.CTkLabel(dbar, text="搜索：", font=ctk.CTkFont(size=12)).pack(side='left', padx=(12, 2))
+        ctk.CTkLabel(dbar, text="搜索", font=ctk.CTkFont(size=12)).pack(side='left', padx=(12, 2))
         ctk.CTkEntry(dbar, textvariable=self.done_search_var, width=180, height=28,
                      placeholder_text="文件夹名").pack(side='left', padx=2)
         # 列表
@@ -1118,7 +1118,7 @@ class App:
                       command=self._batch_rename).pack(side='left', padx=4)
         ctk.CTkButton(obar, text="融合选中", width=90, height=28,
                       command=self._fuse_selected).pack(side='left', padx=4)
-        ctk.CTkButton(obar, text="单文件夹重排001-999", width=148, height=28,
+        ctk.CTkButton(obar, text="序号重排", width=90, height=28,
                       command=self._renumber_selected).pack(side='left', padx=4)
 
         # ---------- Tab3: pkg提取 ----------
@@ -1164,9 +1164,11 @@ class App:
                                          text_color=("#2ecc71", "#2ecc71"), anchor='w', width=700)
         self.status_label.place(x=14, y=12)
         ctk.CTkButton(bot, text="仅预览", width=84, height=32,
+                      hover_color=("#144870", "#1f6aa5"),
                       command=lambda: self._run(False)).place(x=BOTTOM_W - 110, y=10)
         self.btn_run = ctk.CTkButton(bot, text="开始整理", width=116, height=32,
-                                     fg_color=("#1f6aa5", "#144870"), command=self._run)
+                                     fg_color=("#1f6aa5", "#144870"),
+                                     hover_color=("#2a7fc0", "#2563a8"), command=self._run)
         self.btn_run.place(x=BOTTOM_W - 250, y=10)
 
     def _toggle_theme(self):
@@ -1192,7 +1194,7 @@ class App:
                 pass
             self._log("已切换：浅色（白色背景）")
             try:
-                self._refresh()   # 原生 tk 行不跟随 CTk 主题，需重绘颜色
+                self._recolor_rows()   # 只改颜色，不重建列表（避免卡顿）
             except Exception:
                 pass
         else:
@@ -1210,7 +1212,7 @@ class App:
                 pass
             self._log("已切换：深色")
             try:
-                self._refresh()
+                self._recolor_rows()
             except Exception:
                 pass
 
@@ -1247,6 +1249,19 @@ class App:
         with self._log_lock:
             self.log_box.insert('end', msg + '\n')
             self.log_box.see('end')
+
+    def _recolor_rows(self):
+        """主题切换时只更新已有行的颜色，不重建控件（避免卡顿）。"""
+        c = self._row_colors()
+        for widgets in self.row_widgets.values():
+            row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk_canvas = widgets
+            self._draw_check(chk_canvas, var.get(), c)
+            row.configure(bg=c['bg'])
+            l_title.configure(bg=c['bg'], fg=c['done'] if '[已整理]' in l_title.cget('text') else c['fg'])
+            l_grp.configure(bg=c['bg'])
+            l_id.configure(bg=c['bg'])
+            l_cnt.configure(bg=c['bg'])
+            l_src.configure(bg=c['bg'])
 
     def _progress_win(self, title, total, subtitle=''):
         """创建百分比进度弹窗，返回 (win, update(i, text), close)。
