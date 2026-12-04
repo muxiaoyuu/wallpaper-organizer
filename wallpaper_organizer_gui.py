@@ -41,8 +41,8 @@ except ImportError:
     _Image = None
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
-VERSION_MAJOR = 3
-VERSION_MINOR = 17
+VERSION_MAJOR = 4
+VERSION_MINOR = 0
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -907,6 +907,113 @@ def renumber_folder(folder, progress=None):
 
 # ---------------- 主界面 ----------------
 
+# ---------------- 虚拟滚动列表 ----------------
+
+class VirtualList:
+    """tk.Canvas 虚拟滚动：只创建可见行 + 缓冲行，滚动时复用控件填新数据。
+    factory() -> widgets；updater(item, widgets)；row_h 固定行高。"""
+    ROW_H = 34
+    BUFFER = 4  # 上下各多渲染几行，滚动无白边
+
+    def __init__(self, parent, factory, updater, bg):
+        self.factory = factory
+        self.updater = updater
+        self.bg = bg
+        self.frame = tk.Frame(parent, bg=bg)
+        self.frame.pack(fill='both', expand=True, padx=6, pady=(2, 6))
+        self.canvas = tk.Canvas(self.frame, bg=bg, highlightthickness=0, bd=0)
+        self.vsb = tk.Scrollbar(self.frame, orient='vertical', command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self._on_scroll)
+        self.canvas.pack(side='left', fill='both', expand=True)
+        self.vsb.pack(side='right', fill='y')
+        self.inner = tk.Frame(self.canvas, bg=bg)
+        self.inner_id = self.canvas.create_window((0, 0), window=self.inner, anchor='nw')
+        self.items = []
+        self.rows = []          # 固定行池: [(widgets, row_frame), ...]
+        self._pool_size = 0
+        self._last_start = None
+        self.canvas.bind('<Configure>', self._on_configure)
+        # 鼠标滚轮（Windows/Mac/Linux）
+        self.canvas.bind('<MouseWheel>', self._on_wheel)
+        self.canvas.bind('<Button-4>', lambda e: self.canvas.yview_scroll(-3, 'units'))
+        self.canvas.bind('<Button-5>', lambda e: self.canvas.yview_scroll(3, 'units'))
+        self.inner.bind('<MouseWheel>', self._on_wheel)
+
+    def _on_wheel(self, event):
+        try:
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)) * 3, 'units')
+        except Exception:
+            pass
+        return 'break'
+
+    def _on_configure(self, event=None):
+        # canvas 尺寸变化 → 同步 inner 宽度（否则行宽只有1px），调整行池并重新填充
+        try:
+            w = self.canvas.winfo_width()
+            if w > 1:
+                self.canvas.itemconfigure(self.inner_id, width=w)
+                self.inner.configure(width=w)
+        except Exception:
+            pass
+        self._ensure_pool()
+        self.fill(force=True)
+
+    def _on_scroll(self, first, last):
+        self.vsb.set(first, last)
+        self.fill()
+
+    def _ensure_pool(self):
+        """按可见高度创建足够的行控件，多余的不创建。"""
+        try:
+            h = self.canvas.winfo_height()
+        except Exception:
+            h = 400
+        if h <= 1:
+            h = 400
+        need = h // self.ROW_H + 2 * self.BUFFER + 2
+        need = max(need, 6)
+        while len(self.rows) < need:
+            widgets, row_frame = self.factory()
+            row_frame.place(in_=self.inner, x=0, y=0, relwidth=1, height=self.ROW_H)
+            self.rows.append((widgets, row_frame))
+        self._pool_size = need
+
+    def set_items(self, items):
+        """设置数据列表，更新滚动区高度。"""
+        self.items = list(items)
+        total = len(self.items) * self.ROW_H
+        self.canvas.configure(scrollregion=(0, 0, max(total, 1), max(total, 1)))
+        try:
+            w = self.canvas.winfo_width()
+            self.canvas.itemconfigure(self.inner_id, width=max(w, 1), height=max(total, 1))
+            self.inner.configure(width=max(w, 1))
+        except Exception:
+            self.canvas.itemconfigure(self.inner_id, height=max(total, 1))
+        self._ensure_pool()
+        self._last_start = None
+        self.fill(force=True)
+
+    def fill(self, force=False):
+        """按当前滚动位置，把可见数据填入行池。只改文字/勾选，不新建控件。"""
+        if not self.rows:
+            return
+        top = float(self.canvas.yview()[0]) * max(len(self.items) * self.ROW_H, 1)
+        start = max(0, int(top // self.ROW_H) - self.BUFFER)
+        if not force and start == self._last_start:
+            return
+        self._last_start = start
+        for i, (widgets, row_frame) in enumerate(self.rows):
+            idx = start + i
+            if idx < len(self.items):
+                it = self.items[idx]
+                self.updater(it, widgets)
+                row_frame.place(in_=self.inner, x=0, y=idx * self.ROW_H,
+                                relwidth=1, height=self.ROW_H)
+                row_frame.lift()
+            else:
+                row_frame.place_forget()
+
+
 # ---------------- 主界面（CustomTkinter 现代深色风格）----------------
 
 class App:
@@ -1076,8 +1183,10 @@ class App:
             tk.Label(head_inner, text=text, font=_hf, fg=_hc['fg'], bg=_head_bg,
                      width=w, anchor=anch).pack(side='left', padx=pad)
 
-        self.scroll = ctk.CTkScrollableFrame(list_card, corner_radius=6, label_text="")
-        self.scroll.pack(fill='both', expand=True, padx=6, pady=(2, 6))
+        # 虚拟滚动列表：只创建可见行，滚动时复用（大数据不卡）
+        _lc = self._row_colors()
+        self.vlist = VirtualList(list_card, self._make_row, self._update_row, _lc['bg'])
+        self.row_widgets = {}   # 兼容旧代码（虚拟列表下不再逐项存控件）
 
         # ---------- Tab2: 整理后 ----------
         tab_done = self.tabview.tab("整理后")
@@ -1251,17 +1360,25 @@ class App:
             self.log_box.see('end')
 
     def _recolor_rows(self):
-        """主题切换时只更新已有行的颜色，不重建控件（避免卡顿）。"""
+        """主题切换时只更新虚拟列表已有行的颜色，不重建控件。"""
         c = self._row_colors()
-        for widgets in self.row_widgets.values():
+        for widgets, row_frame in getattr(self.vlist, 'rows', []):
             row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk_canvas = widgets
             self._draw_check(chk_canvas, var.get(), c)
+            row_frame.configure(bg=c['bg'])
             row.configure(bg=c['bg'])
             l_title.configure(bg=c['bg'], fg=c['done'] if '[已整理]' in l_title.cget('text') else c['fg'])
             l_grp.configure(bg=c['bg'])
             l_id.configure(bg=c['bg'])
             l_cnt.configure(bg=c['bg'])
             l_src.configure(bg=c['bg'])
+        # 容器背景
+        if hasattr(self, 'vlist'):
+            try:
+                self.vlist.canvas.configure(bg=c['bg'])
+                self.vlist.inner.configure(bg=c['bg'])
+            except Exception:
+                pass
 
     def _progress_win(self, title, total, subtitle=''):
         """创建百分比进度弹窗，返回 (win, update(i, text), close)。
@@ -1796,16 +1913,15 @@ class App:
             canvas.create_line(5, 9, 8, 12, 13, 5, fill='#ffffff', width=2)
         canvas._checked = checked
 
-    def _make_row(self, it):
-        """创建一行控件（原生 tk，速度快），返回 (row, var, labels, chk_canvas)。"""
+    def _make_row(self):
+        """虚拟列表行工厂：创建一行控件，返回 (widgets, row_frame)。"""
         c = self._row_colors()
-        row = tk.Frame(self.scroll, height=34, bg=c['bg'])
-        row.pack(fill='x', padx=2, pady=1)
+        row = tk.Frame(self.vlist.inner, height=self.vlist.ROW_H, bg=c['bg'])
         row.pack_propagate(False)
-        var = tk.BooleanVar(value=it.get('selected', False))
+        var = tk.BooleanVar(value=False)
         chk_canvas = tk.Canvas(row, width=18, height=18, bg=c['bg'], highlightthickness=0, bd=0)
         chk_canvas.pack(side='left', padx=(6, 2))
-        self._draw_check(chk_canvas, var.get(), c)
+        self._draw_check(chk_canvas, False, c)
         font = ("Microsoft YaHei UI", 10)
         l_title = tk.Label(row, text="", font=font, fg=c['fg'], bg=c['bg'], anchor='w', width=54)
         l_title.pack(side='left', padx=(4, 2))
@@ -1817,15 +1933,16 @@ class App:
         l_cnt.pack(side='left', padx=2)
         l_src = tk.Label(row, text="", font=font, fg=c['fg'], bg=c['bg'], anchor='center', width=10)
         l_src.pack(side='left', padx=2)
-        return (row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk_canvas)
+        widgets = (row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk_canvas)
+        return widgets, row
 
-    def _update_row(self, it, widgets, bind_item):
-        """更新一行的显示（复用控件，不重建）。"""
+    def _update_row(self, it, widgets):
+        """虚拟列表行更新：把 item 数据填入已有行控件（复用）。"""
         row, var, (l_title, l_grp, l_id, l_cnt, l_src), chk_canvas = widgets
         c = self._row_colors()
         var.set(it.get('selected', False))
         self._draw_check(chk_canvas, var.get(), c)
-        # 点击 canvas 切换勾选：更新外观 + 回调（回调绑定当前 item）
+        # 点击 canvas 切换勾选：回调绑定当前 item（复用时每次更新都重绑）
         chk_canvas.configure(cursor='hand2')
         def on_click(event=None, i=it, v=var, cv=chk_canvas):
             v.set(not v.get())
@@ -1844,47 +1961,8 @@ class App:
         row.configure(bg=c['bg'])
 
     def _refresh(self):
-        """增量刷新：控件数量不变时只更新文本，避免大列表卡顿。"""
-        vis = self._visible_items()
-        old = list(self.row_widgets.values())   # 按创建顺序
-        n = len(vis)
-        # 数量变化 → 重建（增删行）。分批渲染，避免一次性绘制几百行卡死界面
-        if len(old) != n:
-            for w in self.scroll.winfo_children():
-                w.destroy()
-            self.row_widgets.clear()
-            self._render_token = getattr(self, '_render_token', 0) + 1
-            self._render_pending = True
-            self._render_batch(vis, 0, self._render_token)
-            return
-        if getattr(self, '_render_pending', False):
-            # 上一批还没渲染完 → 取消它，按新结果重建
-            self._render_token += 1
-            for w in self.scroll.winfo_children():
-                w.destroy()
-            self.row_widgets.clear()
-            self._render_batch(vis, 0, self._render_token)
-            return
-        # 数量相同 → 复用：按当前顺序更新每行
-        for it, w in zip(vis, old):
-            self._update_row(it, w, it)
-        # 重置字典键（顺序对齐）
-        self.row_widgets = {id(it): w for it, w in zip(vis, old)}
-
-    def _render_batch(self, vis, start, token):
-        """分批渲染行：每批 60 行，避免一次性绘制卡顿。token 用于取消过期批次。"""
-        if token != getattr(self, '_render_token', 0):
-            return   # 已有新的刷新请求，放弃这一批
-        BATCH = 60
-        end = min(start + BATCH, len(vis))
-        for it in vis[start:end]:
-            w = self._make_row(it)
-            self._update_row(it, w, it)
-            self.row_widgets[id(it)] = w
-        if end < len(vis):
-            self.root.after(30, lambda: self._render_batch(vis, end, token))
-        else:
-            self._render_pending = False
+        """虚拟滚动：只把可见数据交给 vlist，控件数量恒定（约20个），瞬时完成。"""
+        self.vlist.set_items(self._visible_items())
 
     def _on_check(self, item, var=None):
         if var is not None:
