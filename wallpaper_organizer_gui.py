@@ -24,6 +24,8 @@ import shutil
 import struct
 import queue
 import threading
+import functools
+import ctypes
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
@@ -40,7 +42,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 14
+VERSION_MINOR = 15
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -739,16 +741,39 @@ def list_images(folder):
 
 
 def natural_key(s):
-    """Windows 资源管理器式自然排序：数字按数值，文本不区分大小写。"""
+    """自然排序回退（非 Windows）：数字按数值，文本不区分大小写。"""
     return [(0, int(t), '') if t.isdigit() else (1, 0, t.lower()) for t in re.split(r'(\d+)', s)]
 
 
-def scan_done_folders(dest):
+# Windows 资源管理器的比较函数（中文按拼音、数字按数值），与系统排序完全一致
+try:
+    _cmp_logical = ctypes.windll.shlwapi.StrCmpLogicalW
+    _cmp_logical.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+    _cmp_logical.restype = ctypes.c_int
+except Exception:
+    _cmp_logical = None
+
+
+def windows_key(s):
+    """用于sorted的key：调用 Windows StrCmpLogicalW，非 Windows 回退 natural_key。"""
+    if _cmp_logical is not None:
+        return functools.cmp_to_key(lambda a, b: _cmp_logical(a, b))(s)
+    return natural_key(s)
+
+
+def windows_sorted(items, reverse=False):
+    """按 Windows 资源管理器名称排序。"""
+    if _cmp_logical is not None:
+        return sorted(items, key=functools.cmp_to_key(_cmp_logical), reverse=reverse)
+    return sorted(items, key=natural_key, reverse=reverse)
+
+
+def scan_done_folders(dest, reverse=False):
     """扫描目标目录里含图片的文件夹；排序同 Windows 资源管理器；默认删除空文件夹。"""
     result = []
     if not os.path.isdir(dest):
         return result
-    for name in sorted(os.listdir(dest), key=natural_key):
+    for name in windows_sorted(os.listdir(dest), reverse=reverse):
         path = os.path.join(dest, name)
         if not os.path.isdir(path):
             continue
@@ -907,6 +932,7 @@ class App:
         self.group_var = tk.StringVar(value='全部')
         self.search_var = tk.StringVar()
         self.done_search_var = tk.StringVar()   # 整理后页搜索
+        self.done_sort_reverse = False          # 整理后页排序：False升序 / True降序
         self.status_var = tk.StringVar(value="就绪 — 点【扫描壁纸】开始，或把 scene.pkg 拖到下方区域")
 
         self.items = []
@@ -1065,6 +1091,9 @@ class App:
         ctk.CTkButton(dbar, text="全选", width=48, height=28, command=lambda: self._select_done_all(True)).pack(side='left', padx=3)
         ctk.CTkButton(dbar, text="全不选", width=56, height=28, command=lambda: self._select_done_all(False)).pack(side='left', padx=3)
         ctk.CTkButton(dbar, text="打开目录", width=70, height=28, command=self._open_dest).pack(side='left', padx=3)
+        self.sort_btn = ctk.CTkButton(dbar, text="↑ 升序", width=64, height=28,
+                                      command=self._toggle_done_sort)
+        self.sort_btn.pack(side='left', padx=3)
         # 整理后页搜索（按文件夹名）
         self.done_search_var.trace_add('write', lambda *_: self._refresh_done())
         ctk.CTkLabel(dbar, text="搜索：", font=ctk.CTkFont(size=12)).pack(side='left', padx=(12, 2))
@@ -1218,14 +1247,57 @@ class App:
             self.log_box.insert('end', msg + '\n')
             self.log_box.see('end')
 
+    def _progress_win(self, title, total, subtitle=''):
+        """创建百分比进度弹窗，返回 (win, update(i, text), close)。
+        update 会强制刷新界面，掩盖批量操作的卡顿感。"""
+        win = ctk.CTkToplevel(self.root)
+        win.title(title)
+        win.geometry("460x120")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.update_idletasks()
+        x = self.root.winfo_x() + (self.root.winfo_width() - 460) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - 120) // 2
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        win.protocol("WM_DELETE_WINDOW", lambda: None)   # 不允许中途关闭
+        lbl = ctk.CTkLabel(win, text=f"0%  {subtitle}", font=ctk.CTkFont(size=15, weight="bold"))
+        lbl.pack(anchor='w', padx=20, pady=(14, 6))
+        pb = ctk.CTkProgressBar(win, height=18)
+        pb.pack(fill='x', padx=20)
+        pb.set(0)
+        win.update()
+
+        def update(i, text=''):
+            pct = min(i / total, 1.0) if total else 1.0
+            pb.set(pct)
+            lbl.configure(text=f"{int(pct * 100)}%  {text or subtitle}")
+            try:
+                win.update()
+            except Exception:
+                pass
+
+        def close():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        return win, update, close
+
     # ---------- 整理后 ----------
+    def _toggle_done_sort(self):
+        """切换整理后页排序升降序。"""
+        self.done_sort_reverse = not self.done_sort_reverse
+        self.sort_btn.configure(text="↓ 降序" if self.done_sort_reverse else "↑ 升序")
+        self._scan_done()
+
     def _scan_done(self):
         """扫描目标目录里的文件夹。"""
         dest = self.dest_dir.get().strip()
         if not os.path.isdir(dest):
             messagebox.showwarning("提示", "目标目录不存在：" + dest)
             return
-        self.done_items = scan_done_folders(dest)
+        self.done_items = scan_done_folders(dest, reverse=self.done_sort_reverse)
         self._refresh_done()
         self._log(f"整理后：扫描到 {len(self.done_items)} 个含图片的文件夹")
         self.status_var.set(f"整理后：{len(self.done_items)} 个文件夹")
@@ -1296,8 +1368,12 @@ class App:
             messagebox.showerror("错误", "同名文件夹已存在：" + new_name)
             return
         try:
+            _, upd, close = self._progress_win("重命名中", 2, f"正在重命名 {it['name']}")
+            upd(1, "正在重命名")
             os.rename(it['path'], target)
+            upd(2, "正在刷新列表")
             self._scan_done()
+            close()
             self.status_var.set(f"已重命名：{it['name']} → {new_name}")
             self._log(f"重命名文件夹：{it['name']} → {new_name}")
         except Exception as e:
@@ -1400,7 +1476,9 @@ class App:
             return
         renamed = []   # 成功改名的文件夹所在的父目录 + 新名字
         done = skipped = 0
-        for it in sel:
+        _, upd, close = self._progress_win("批量改名中", len(sel) + 1, f"共 {len(sel)} 个文件夹")
+        for i, it in enumerate(sel, 1):
+            upd(i, f"正在改名：{it['name'][:20]}")
             new_name = calc_name(it['name'], mode, val)
             if not new_name or new_name == it['name'] or any(c in new_name for c in '\\/:*?"<>|'):
                 skipped += 1
@@ -1416,6 +1494,7 @@ class App:
                 done += 1
             except Exception:
                 skipped += 1
+        upd(len(sel) + 1, "正在刷新列表")
         self._scan_done()
         if keep and renamed:
             # 保持改名后的文件夹仍为勾选状态，方便继续改名
@@ -1424,6 +1503,7 @@ class App:
                 if it['name'] in keep_set:
                     it['selected'] = True
             self._refresh_done()
+        close()
         self.status_var.set(f"批量改名完成：成功 {done} 个，跳过 {skipped} 个")
         self._log(f"批量改名（{mode} {val}）：成功 {done}，跳过 {skipped}")
 
@@ -1481,8 +1561,10 @@ class App:
             return
         # 先去重算出实际张数，用于默认名里的数字P（同时缓存结果避免重复哈希）
         self.status_var.set("正在统计去重张数…")
-        self.root.update_idletasks()
+        _, stat_upd, stat_close = self._progress_win("统计中", 1, "正在按内容去重统计…")
         prepared = unique_images(sel)
+        stat_upd(1, "统计完成")
+        stat_close()
         all_files, unique, _ = prepared
         total = len(all_files)
         default_name = f"{base_folder_name(base_name)}-{len(unique)}P"
@@ -1495,20 +1577,24 @@ class App:
             return
         self.btn_run.configure(state='disabled')
         self.status_var.set("正在融合去重…")
+        _, upd, close = self._progress_win("融合中", len(unique) + 1, f"共 {len(unique)} 张图片")
         def work():
             try:
                 def prog(i, n):
-                    self.root.after(0, lambda i=i, n=n: self.status_var.set(f"融合中 {i}/{n}"))
+                    self.root.after(0, lambda i=i, n=n: (upd(i, "正在融合去重"),
+                                                         self.status_var.set(f"融合中 {i}/{n}")))
                 out, orig, uniq, dup, deleted = fuse_folders(sel, dest, base_name, prog, del_orig, do_rename, custom_name, prepared)
                 def done():
+                    upd(len(unique) + 1, "正在刷新列表")
                     self._scan_done()
+                    close()
                     extra = f"，已删除 {len(deleted)} 个原文件夹" if deleted else ""
                     ren = "已重排 001-999" if do_rename else "保留原文件名"
                     self.status_var.set(f"融合完成：{orig} → {uniq} 张（去重 {dup}），{ren}{extra}")
                     self._log(f"融合完成：{os.path.basename(out)}，{orig}→{uniq} 张，去重 {dup} 张，{ren}{extra}")
                 self.root.after(0, done)
             except Exception as e:
-                self.root.after(0, lambda: (self.status_var.set(f"融合失败：{e}"), self._log(f"融合失败：{e}")))
+                self.root.after(0, lambda: (close(), self.status_var.set(f"融合失败：{e}"), self._log(f"融合失败：{e}")))
             finally:
                 self.root.after(0, lambda: self.btn_run.configure(state='normal'))
         threading.Thread(target=work, daemon=True).start()
@@ -1526,18 +1612,22 @@ class App:
             return
         self.btn_run.configure(state='disabled')
         self.status_var.set("正在重排编号…")
+        _, upd, close = self._progress_win("重排编号中", it['count'] + 1, f"共 {it['count']} 张图片")
         def work():
             try:
                 def prog(i, n):
-                    self.root.after(0, lambda i=i, n=n: self.status_var.set(f"重排中 {i}/{n}"))
+                    self.root.after(0, lambda i=i, n=n: (upd(i, "正在重排编号"),
+                                                         self.status_var.set(f"重排中 {i}/{n}")))
                 _, n = renumber_folder(it['path'], prog)
                 def done():
+                    upd(it['count'] + 1, "正在刷新列表")
                     self._scan_done()
+                    close()
                     self.status_var.set(f"重排完成：{n} 张图片已编号 001-{n:03d}")
                     self._log(f"重排完成：{it['name']}，{n} 张")
                 self.root.after(0, done)
             except Exception as e:
-                self.root.after(0, lambda: (self.status_var.set(f"重排失败：{e}"), self._log(f"重排失败：{e}")))
+                self.root.after(0, lambda: (close(), self.status_var.set(f"重排失败：{e}"), self._log(f"重排失败：{e}")))
             finally:
                 self.root.after(0, lambda: self.btn_run.configure(state='normal'))
         threading.Thread(target=work, daemon=True).start()
