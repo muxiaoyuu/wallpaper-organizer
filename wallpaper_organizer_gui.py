@@ -42,7 +42,7 @@ except ImportError:
 
 # 版本号：大改升主版本(1.0→2.0)，小改升次版本(2.1→2.2)
 VERSION_MAJOR = 3
-VERSION_MINOR = 15
+VERSION_MINOR = 16
 VERSION = f"{VERSION_MAJOR}.{VERSION_MINOR}"
 APP_TITLE = f"壁纸整理工具（wallpaper）  v{VERSION}"
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp', '.tif', '.tiff'}
@@ -1087,7 +1087,8 @@ class App:
         dbar.pack_propagate(False)
         self.card_frames.append(dbar)
         ctk.CTkLabel(dbar, text="目标目录里的文件夹：", font=ctk.CTkFont(size=12)).pack(side='left', padx=(10, 4))
-        ctk.CTkButton(dbar, text="扫描整理后", width=90, height=28, command=self._scan_done).pack(side='left', padx=4)
+        ctk.CTkButton(dbar, text="刷新列表", width=80, height=28,
+                      command=self._scan_done).pack(side='left', padx=4)
         ctk.CTkButton(dbar, text="全选", width=48, height=28, command=lambda: self._select_done_all(True)).pack(side='left', padx=3)
         ctk.CTkButton(dbar, text="全不选", width=56, height=28, command=lambda: self._select_done_all(False)).pack(side='left', padx=3)
         ctk.CTkButton(dbar, text="打开目录", width=70, height=28, command=self._open_dest).pack(side='left', padx=3)
@@ -1368,13 +1369,14 @@ class App:
             messagebox.showerror("错误", "同名文件夹已存在：" + new_name)
             return
         try:
-            _, upd, close = self._progress_win("重命名中", 2, f"正在重命名 {it['name']}")
-            upd(1, "正在重命名")
+            _, upd, close = self._progress_win("重命名中", 1, f"正在重命名 {it['name']}")
+            upd(1, "已完成")
             os.rename(it['path'], target)
-            upd(2, "正在刷新列表")
-            self._scan_done()
+            # 更新内存数据（不重新扫描，避免卡顿），列表显示需手动点"刷新列表"
+            it['name'] = new_name
+            it['path'] = target
             close()
-            self.status_var.set(f"已重命名：{it['name']} → {new_name}")
+            self.status_var.set(f"已重命名：→ {new_name}（点『刷新列表』更新显示）")
             self._log(f"重命名文件夹：{it['name']} → {new_name}")
         except Exception as e:
             messagebox.showerror("错误", f"重命名失败：{e}")
@@ -1474,9 +1476,8 @@ class App:
         if '删字数' in mode and (not val.isdigit() or int(val) < 1):
             messagebox.showerror("错误", "删除字数请输入正整数。")
             return
-        renamed = []   # 成功改名的文件夹所在的父目录 + 新名字
         done = skipped = 0
-        _, upd, close = self._progress_win("批量改名中", len(sel) + 1, f"共 {len(sel)} 个文件夹")
+        _, upd, close = self._progress_win("批量改名中", len(sel), f"共 {len(sel)} 个文件夹")
         for i, it in enumerate(sel, 1):
             upd(i, f"正在改名：{it['name'][:20]}")
             new_name = calc_name(it['name'], mode, val)
@@ -1490,21 +1491,21 @@ class App:
                 continue
             try:
                 os.rename(it['path'], target)
-                renamed.append((parent, new_name))
+                # 更新内存数据（不重新扫描，避免卡顿）；selected 保持不变
+                old_name = it['name']
+                it['name'] = new_name
+                it['path'] = target
                 done += 1
             except Exception:
                 skipped += 1
-        upd(len(sel) + 1, "正在刷新列表")
-        self._scan_done()
-        if keep and renamed:
-            # 保持改名后的文件夹仍为勾选状态，方便继续改名
-            keep_set = set(new_name for _, new_name in renamed)
-            for it in self.done_items:
-                if it['name'] in keep_set:
-                    it['selected'] = True
-            self._refresh_done()
         close()
-        self.status_var.set(f"批量改名完成：成功 {done} 个，跳过 {skipped} 个")
+        # keep 选项现在天然生效（不刷新→勾选保持）；刷新显示需手动点"刷新列表"
+        tip = "（点『刷新列表』更新显示）" if done else ""
+        if not keep and done:
+            # 未勾选保持选中：把刚改名的项取消勾选（内存状态，显示待手动刷新）
+            for it in sel:
+                it['selected'] = False
+        self.status_var.set(f"批量改名完成：成功 {done} 个，跳过 {skipped} 个 {tip}")
         self._log(f"批量改名（{mode} {val}）：成功 {done}，跳过 {skipped}")
 
     def _ask_fuse_options(self, n_folders, total, default_name):
@@ -1585,12 +1586,11 @@ class App:
                                                          self.status_var.set(f"融合中 {i}/{n}")))
                 out, orig, uniq, dup, deleted = fuse_folders(sel, dest, base_name, prog, del_orig, do_rename, custom_name, prepared)
                 def done():
-                    upd(len(unique) + 1, "正在刷新列表")
-                    self._scan_done()
+                    upd(len(unique) + 1, "已完成")
                     close()
                     extra = f"，已删除 {len(deleted)} 个原文件夹" if deleted else ""
                     ren = "已重排 001-999" if do_rename else "保留原文件名"
-                    self.status_var.set(f"融合完成：{orig} → {uniq} 张（去重 {dup}），{ren}{extra}")
+                    self.status_var.set(f"融合完成：{orig} → {uniq} 张（去重 {dup}），{ren}{extra}（点『刷新列表』更新显示）")
                     self._log(f"融合完成：{os.path.basename(out)}，{orig}→{uniq} 张，去重 {dup} 张，{ren}{extra}")
                 self.root.after(0, done)
             except Exception as e:
@@ -1620,10 +1620,9 @@ class App:
                                                          self.status_var.set(f"重排中 {i}/{n}")))
                 _, n = renumber_folder(it['path'], prog)
                 def done():
-                    upd(it['count'] + 1, "正在刷新列表")
-                    self._scan_done()
+                    upd(it['count'] + 1, "已完成")
                     close()
-                    self.status_var.set(f"重排完成：{n} 张图片已编号 001-{n:03d}")
+                    self.status_var.set(f"重排完成：{n} 张图片已编号 001-{n:03d}（点『刷新列表』更新显示）")
                     self._log(f"重排完成：{it['name']}，{n} 张")
                 self.root.after(0, done)
             except Exception as e:
